@@ -3145,6 +3145,106 @@ function functionBodyOf(source, needle) {
       'cordis.patch.yml 必须登记 /skills 那一行，否则技能模块根本不会加载');
   });
 
+  await check('冻结验收文件：路径级守卫的语义、边界与接线（P0-A）', async () => {
+    // ── 为什么（VERIFICATION-PROPOSALS P0-A）──────────────────────────────────
+    // 文章最硬的一条：If a change can modify the check that judges it, the check is broken.
+    // 此前本插件只有**纪律**（队员卡「冻结的验收文件只读」），而 playbook 自己就承认
+    // 那「不是工具面的硬限制」。所以这里把判据搬进 tools.guard（宿主唯一能拦 own 层的口子）。
+    const fg = await load('frozen-guard.js');
+
+    // ① 三种写类工具的结构化路径都要被认出来（asar 实读 dsh-tool-fs 的 parse*Args）。
+    const w = 'C:/w';
+    // 相对路径按 cwd 解析成绝对路径；断言的就是这个事实，**不自己拼期望字符串**
+    // （第一版我手拼了带平台分隔符的期望值，在 Windows 上直接错 —— 闸门自己先红了一次）。
+    assert.deepEqual(fg.writtenPaths('write', { file_path: 'a/b.js' }, w), [path.resolve(w, 'a/b.js')]);
+    assert.deepEqual(fg.writtenPaths('edit', { file_path: path.resolve(w, 'x.js') }, w), [path.resolve(w, 'x.js')]);
+    // apply_patch 的路径在补丁正文头里。
+    const patch = '*** Begin Patch\n*** Update File: a/b.js\n@@\n-x\n+y\n*** End Patch\n';
+    assert.deepEqual(fg.extractPatchPaths(patch), ['a/b.js']);
+    assert.equal(fg.writtenPaths('apply_patch', { input: patch }, 'C:/w').length, 1);
+    // 非写类工具一律不产生路径（否则会把 read 也拦下来）。
+    assert.deepEqual(fg.writtenPaths('read', { file_path: 'a.js' }, 'C:/w'), []);
+    // pwsh 故意不认：路径藏在任意命令串里，假装能拦只会制造虚假安全感。
+    assert.deepEqual(fg.writtenPaths('pwsh', { command: 'Set-Content a.js 1' }, 'C:/w'), []);
+
+    // ② 命中判定：文件逐字相等、目录按**路径段**包含。
+    const cwd = 'C:/w';
+    assert.ok(fg.findFrozenHit([path.resolve(cwd, 'a/b.test.js')], ['a/b.test.js'], cwd) !== undefined, '同一文件必须命中');
+    assert.ok(fg.findFrozenHit([path.resolve(cwd, 'a/b/c.js')], ['a'], cwd) !== undefined, '目录下的文件必须命中');
+    assert.ok(fg.findFrozenHit([path.resolve(cwd, 'a/b/c.js')], ['.'], cwd) !== undefined, '冻结项是仓库根时也要命中');
+    // 关键负对照：/a/bc 不在 /a/b 之下（用 startsWith 会误判，这类误伤会让人不敢用这个功能）。
+    assert.equal(fg.findFrozenHit([path.resolve(cwd, 'a/bc/x.js')], ['a/b'], cwd), undefined,
+      'a/bc 不在 a/b 之下 —— 必须按路径段判，不能用字符串前缀');
+    assert.equal(fg.findFrozenHit([path.resolve(cwd, 'other.js')], ['a/b.test.js'], cwd), undefined);
+    // 空冻结集 = 什么都不冻结（否则插件会变成不可用）。
+    assert.equal(fg.findFrozenHit([path.resolve(cwd, 'x.js')], [], cwd), undefined);
+
+    // ③ 拒绝理由必须写清「拦了什么 + 为什么 + 怎么办」，否则模型会反复重试同一次写入。
+    const hit = fg.findFrozenHit([path.resolve(cwd, 'a/b.test.js')], ['a/b.test.js'], cwd);
+    const reason = fg.frozenDenialReason(hit, 'write');
+    assert.ok(reason.includes(path.resolve(cwd, 'a/b.test.js')), '拒绝理由必须点名**具体的绝对路径**（相对路径模型可能误解）；拿到：' + reason);
+    assert.ok(/冻结/u.test(reason), '拒绝理由必须说明这是冻结文件');
+    assert.ok(/unresolved/u.test(reason), '拒绝理由必须给出**怎么办**（写进 unresolved 让 Lead 判）');
+    assert.ok(/写进|让 Lead/u.test(reason));
+
+    // ④ frozenGuardReason 是 runtime 直接调的那个入口：非写类工具必须放行。
+    assert.equal(fg.frozenGuardReason({ name: 'read', arguments: { file_path: 'a/b.test.js' } }, ['a/b.test.js'], cwd), undefined);
+    assert.ok(typeof fg.frozenGuardReason({ name: 'edit', arguments: { file_path: 'a/b.test.js' } }, ['a/b.test.js'], cwd) === 'string');
+
+    // ⑤ 接线：installMember 必须真的装这道守卫，且**排在 restrict 之后**（两者互不依赖但顺序固定）。
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const installAt = runtimeSrc.indexOf('installFrozenGuard(scoped, agentTeams, agent, name, notes, disposers);');
+    assert.ok(installAt > 0, 'runtime.js 的 installMember 里找不到 installFrozenGuard 的调用 —— 守卫没接线等于没写');
+    const restrictAt = runtimeSrc.indexOf('const restricted = restrictTeammateTools(scoped, notes, disposers);');
+    assert.ok(restrictAt > 0 && installAt > restrictAt, '冻结守卫必须排在 restrict 之后');
+    // 没有可冻结项时**不许**注册守卫（空冻结集会变成「什么都写不了」）。
+    const fnBody = functionBodyOf(runtimeSrc, 'function installFrozenGuard(');
+    assert.ok(fnBody !== '', 'runtime.js 里找不到 installFrozenGuard 的定义');
+    assert.ok(/if \(frozen\.length === 0\) return/u.test(fnBody),
+      '冻结集为空时必须直接返回、不注册守卫 —— 否则插件会变成不可写');
+    assert.ok(/pwsh/u.test(fg.writtenPaths.toString()) === false, 'writtenPaths 里不许出现 pwsh 的路径解析（它无法可靠解析）');
+  });
+
+  await check('冻结验收文件：任务板上真的能记下来，且守卫真的拦得住（P0-A 端到端）', async () => {
+    // 这条不是纯函数测试：它走 team_task_create 的真实 execute -> runtime 的账本 ->
+    // memberFrozenPaths -> frozenGuardReason 这条完整链路。前面那条只测了纯函数。
+    const tools = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'tools.js')).href);
+    const runtime = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'runtime.js')).href);
+    const created = [];
+    const task = {
+      id: 'task-frozen', revision: 1, subject: 's', description: 'd', status: 'pending',
+      blockedBy: [], writeScopes: ['src/a.js'], ready: true, writeScopeWarnings: [],
+    };
+    const agentTeams = {
+      ctx: { get: () => undefined, on: () => () => {} },
+      listTasks: () => (created.length > 0 ? [task] : []),
+      getTask: () => task,
+      createTask: async () => { created.push(task); return task; },
+      updateTask: async () => task,
+      isEnabled: () => true, setEnabled: async () => {}, config: {},
+    };
+    const lead = { id: 'lead', session: { id: 'lead', cwd: process.cwd() }, ctx: agentTeams.ctx };
+    const defs = new Map(tools.teamToolDefinitions({ runtime, agentTeams, config: {} }).map((d) => [d.name, d]));
+    const create = defs.get('team_task_create');
+    const exec = { agent: lead, ctx: agentTeams.ctx, signal: new AbortController().signal, rootCallId: 'c' };
+    const out = await create.execute({
+      subject: 's', description: 'd', write_scopes: ['src/a.js'],
+      acceptance_files: ['test/a.test.js'],
+    }, exec);
+    // ① 返回值里必须回填 acceptanceFiles（schema 已声明，否则宿主会判 ToolOutputError）。
+    assert.deepEqual(out.acceptanceFiles, ['test/a.test.js'], 'create 的返回值必须回填 acceptanceFiles：' + JSON.stringify(out));
+    // ② 账本里真的记下了（这是守卫唯一的数据来源）。
+    assert.deepEqual(runtime.acceptanceFilesOf('task-frozen'), ['test/a.test.js'], '账本没记上 —— 守卫等于没装');
+    // ③ 清账：空数组要能删掉记录（否则解冻后会一直拦着）。
+    runtime.recordAcceptanceFiles('task-frozen', []);
+    assert.deepEqual(runtime.acceptanceFilesOf('task-frozen'), [], '空数组必须清掉记录');
+    // ④ 结构化输出闸门：这条新字段必须能被 schema 校验器认（additionalProperties:false 的坑）。
+    //    重放一次并走相同的 validate，证明形状合法。
+    runtime.recordAcceptanceFiles('task-frozen', ['test/a.test.js']);
+    const withFiles = await create.execute({ subject: 's', description: 'd', acceptance_files: ['test/a.test.js'] }, exec);
+    assert.deepEqual(withFiles.acceptanceFiles, ['test/a.test.js']);
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门

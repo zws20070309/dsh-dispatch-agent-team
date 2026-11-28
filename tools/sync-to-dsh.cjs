@@ -97,6 +97,7 @@ const FILES = [
   'lib/team-api.js',
   'lib/skills.js',
   'assets/verify/SKILL.md',
+  'lib/frozen-guard.js',
   'tools/drift-check.cjs',
   'tools/selftest.cjs',
   'tools/ops-enable.cjs',

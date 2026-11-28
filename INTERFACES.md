@@ -361,6 +361,12 @@ export function failedMemberIds();          // -> Map<agentId, {kind:'error', me
 export function noteMemberActivity(agentId, at);   // 队员活动记账的唯一写入点（session/event 监听器调用）
 export function memberIdleMs(agentId, now?);       // 距上次活动多少毫秒；**没有记录返回 undefined**（不是 0）
 export function memberActivity();                  // 快照 Map<agentId, 时间戳>
+export function recordAcceptanceFiles(taskId, files); // 任务 id -> 冻结验收文件（P0-A，2026-11-28）。
+export function acceptanceFilesOf(taskId);         // -> string[]；没有记录时是**空数组**（不是 undefined）
+                                            //   为什么自己记一份：官方 createTask/updateTask 只认它自己那几个键，
+                                            //   塞新键要么被丢要么报错。进程内即可 —— 它的用途是保护**正在跑**的队员。
+                                            //   runtime 的冻结守卫与 tools.js 的返回值回填读同一份账本；
+                                            //   缺这两个键 = 守卫永远拿不到冻结集 = 静默失效（有闸门钉着）。
                                             // 2026-11-19：wait_agent 超时只回 {timedOut:true}，
                                             // 在跑的队员与卡死的队员在 Lead 眼里一模一样 —— 这三个口就是补这个缺口。
                                             //   **以错误结束**的队员（list_agents 标注用）。与 truncated 不同：

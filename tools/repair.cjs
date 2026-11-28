@@ -228,6 +228,8 @@ const PACKAGE_FILES = [
   // 少任何一个，技能在安装副本里会静默消失（宿主读不到 SKILL.md 就把它从目录里剔除）。
   'lib/skills.js',
   'assets/verify/SKILL.md',
+  // P0-A（2026-11-28）：冻结验收文件的路径级守卫（runtime 静态 import 它）。
+  'lib/frozen-guard.js',
   'tools/drift-check.cjs',
   'tools/selftest.cjs',
   'tools/ops-enable.cjs',
