@@ -3519,19 +3519,35 @@ function functionBodyOf(source, needle) {
     for (const p of [path.resolve('locked.test.mjs'), path.resolve('.probe-tmp/verify3/other.test.mjs'), path.resolve('.probe-tmp/verify2/locked.test.mjs')]) {
       assert.equal(fg.findFrozenHit([p], frozenRel, undefined), undefined, '误拦了不该拦的文件：' + p);
     }
-    // ④ 跨 turn 重装：必须在 turn/start 里按真实可见性检查，且必须 force。
+    // ④ 跨 turn 重装必须是**可达**的代码，不是「源码里有这段文字」。
+    //   2026-11-28 第五轮：上一版这条闸门只 grep 源码里有没有
+    //   `forceSyncMember(target, liveAgent, { force: true })` —— 它确实在，所以闸门绿；
+    //   而那个分支里的 `const liveAgent = agent;` 里 **agent 这个绑定根本不存在**
+    //   （回调形参只有 (session, event)），于是每次 turn/start 都抛 ReferenceError，
+    //   被 catch 吞成一条诊断，分支从未执行过。文本闸门验证不了可达性 —— 这是老坑，
+    //   所以这里改成**真的派发一条 turn/start**，再断言工具回来了。
     assert.ok(/missingTeamTools\(/u.test(runtimeSrc), '必须有「团队工具是否真的还在」的检查函数');
-    assert.ok(/if \(event\.type === 'turn\/start'\)[\s\S]{0,1200}?missingTeamTools\(/u.test(runtimeSrc),
-      'turn/start 分支里必须做一次真实可见性检查（真机第二轮就是这么丢的）');
-    assert.ok(/forceSyncMember\(target, liveAgent, \{ force: true \}\)/u.test(runtimeSrc),
-      '重装必须传 force —— 非 force 会因账本还在而直接返回 ok，什么都不做');
-    // ⑤ force 语义必须真能拆旧账（否则重装是空转）。行为验证：
+    // 只认**真的代码行**（行首只有缩进）——注释里提到这段文字是允许的，那正是回归说明。
+    assert.ok(!/(?:^|\n)[ \t]*const liveAgent = agent;/u.test(runtimeSrc),
+      'turn/start 回调里不许出现 `const liveAgent = agent;` —— 那个作用域没有 agent 绑定，必然抛 ReferenceError');
+    // ⑤ force 语义 + turn/start 端到端。**替身必须把两个 agent 的工具面分开记**：
+    //   上一版让 root 与 child 共用一个数组，于是「重装 root」也能让 child 的断言变绿 ——
+    //   替身比实现干净，正是本仓库反复踩的坑。
     {
-      const installed = [];
-      const mk = () => ({
+      const handlers = new Map();
+      const surfaceOf = new Map();
+      const sinkFor = (id) => { if (!surfaceOf.has(id)) surfaceOf.set(id, []); return surfaceOf.get(id); };
+      // 撤销计数：用来区分「工具还在、什么都没做」与「拆了又装回来」（最终集合一样）。
+      const revokes = { n: 0 };
+      const churnCount = () => revokes.n;
+      const mk = (id) => ({
         tools: {
-          register: (d) => { installed.push(d.name); return () => { const i = installed.indexOf(d.name); if (i >= 0) installed.splice(i, 1); }; },
-          get: (n) => (installed.includes(n) ? { name: n } : undefined),
+          register: (d) => {
+            const sink = sinkFor(id);
+            sink.push(d.name);
+            return () => { revokes.n += 1; const i = sink.indexOf(d.name); if (i >= 0) sink.splice(i, 1); };
+          },
+          get: (n) => (sinkFor(id).includes(n) ? { name: n } : undefined),
           restrict: () => () => {},
           guard: () => () => {},
         },
@@ -3540,28 +3556,146 @@ function functionBodyOf(source, needle) {
       const task2 = { id: 'tg', revision: 1, subject: 's', description: 'd', status: 'in_progress', ownerName: 'builder-g', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [], acceptanceFiles: [] };
       const sub2 = { rootOf: (a) => (a.id === 'child-g' ? root2 : a), namesOf: (a) => (a.id === 'child-g' ? { self: 'builder-g', parent: 'lead' } : { self: 'lead' }), listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {} };
       const at2 = { ctx: null, listTasks: (c) => { if (!c || !c.id) throw new TypeError('no caller'); return [task2]; }, isEnabled: () => true, setEnabled: async () => {}, config: {} };
-      const root2 = { id: 'root-g', session: { id: 'root-g', header: { cwd: process.cwd() } }, ctx: mk() };
-      const child2 = { id: 'child-g', session: { id: 'child-g', header: { cwd: process.cwd(), origin: 'subagent' } }, ctx: mk() };
-      const hostCtx2 = { get: (n) => (n === 'subagents' ? sub2 : n === 'agentTeams' ? at2 : undefined), on: () => () => {} };
+      const root2 = { id: 'root-g', session: { id: 'root-g', header: { cwd: process.cwd() } }, ctx: mk('root-g') };
+      const child2 = { id: 'child-g', session: { id: 'child-g', header: { cwd: process.cwd(), origin: 'subagent' } }, ctx: mk('child-g') };
+      const hostCtx2 = {
+        get: (n) => (n === 'subagents' ? sub2 : n === 'agentTeams' ? at2 : n === 'agents' ? { list: () => [root2, child2] } : undefined),
+        on: (evt, fn) => { if (!handlers.has(evt)) handlers.set(evt, []); handlers.get(evt).push(fn); return () => {}; },
+      };
       hostCtx2.root = hostCtx2; at2.ctx = hostCtx2;
       const runtime = await load('runtime.js');
       runtime.watchAgents(hostCtx2);
       await runtime.enable(hostCtx2, root2, {});
       runtime.forceSyncMember(hostCtx2, child2);
-      assert.ok(installed.includes('report_result'), '初次安装后必须有 report_result');
+      const childSink = sinkFor('child-g');
+      assert.ok(childSink.includes('report_result'), '初次安装后必须有 report_result');
       // 模拟跨 turn 丢失（宿主重建作用域）
       for (const n of ['report_result', 'ask_lead', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']) {
-        const i = installed.indexOf(n); if (i >= 0) installed.splice(i, 1);
+        const i = childSink.indexOf(n); if (i >= 0) childSink.splice(i, 1);
       }
-      assert.ok(!installed.includes('report_result'), '模拟移除失败');
+      assert.ok(!childSink.includes('report_result'), '模拟移除失败');
       // 非 force：账本还在，直接返回 ok，什么都不做
       runtime.forceSyncMember(hostCtx2, child2);
-      assert.ok(!installed.includes('report_result'), '非 force 不该重装（这是既定幂等语义）');
-      // force：必须真的装回来
-      runtime.forceSyncMember(hostCtx2, child2, { force: true });
-      assert.ok(installed.includes('report_result'), 'force 重装后必须恢复 report_result');
+      assert.ok(!childSink.includes('report_result'), '非 force 不该重装（这是既定幂等语义）');
+      // 真派发一条 turn/start —— 这条断言就是「分支可达性」本身
+      const diagBefore = runtime.diagnostics().length;
+      const eventHandlers = handlers.get('session/event') ?? [];
+      assert.ok(eventHandlers.length > 0, '必须订阅了 session/event（否则 turn/start 这一路根本不存在）');
+      for (const fn of eventHandlers) fn(child2.session, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 2 } });
+      const newDiags = runtime.diagnostics().slice(diagBefore);
+      assert.deepEqual(newDiags, [], 'turn/start 重装路径不许抛错被吞成诊断 —— 真机那次就是 "agent is not defined"。实际新增：' + JSON.stringify(newDiags));
+      assert.ok(childSink.includes('report_result'), 'turn/start 之后团队工具必须真的回来（真机第二轮就是在这里丢的）');
+      assert.deepEqual([...childSink].sort(), [...roster.MEMBER_TEAM_TOOL_NAMES].sort(), 'turn/start 重装后队员工具面必须完整，实际：' + JSON.stringify(childSink));
+      // 负对照：工具都在时再派发一次，不许把作用域**拆了又装**（否则每个 turn 都在抖）。
+      // ⚠️ 这里必须数「注册动作次数」，不能比最终集合 —— 拆掉再装回来集合一模一样，
+      // 集合比对看不出来（本闸门第一版就是这么假的：把 `missingTeamTools(...) > 0`
+      // 改成 `true` 做变异，断言仍然绿）。替身里加一个撤销计数，拆一次就 +1。
+      const before2 = [...sinkFor('child-g')].sort();
+      const churnBefore = churnCount();
+      for (const fn of eventHandlers) fn(child2.session, { type: 'turn/start', seq: 2, time: Date.now(), data: { turn: 3 } });
+      assert.deepEqual([...sinkFor('child-g')].sort(), before2, '工具都在时 turn/start 不该动作用域');
+      assert.equal(churnCount(), churnBefore, '工具都在时 turn/start 不许拆了重装（每个 turn 都在抖）——这次多撤销了 ' + (churnCount() - churnBefore) + ' 次注册');
       await runtime.disable(hostCtx2, {});
     }
+  });
+
+  await check('通用不变量：团队整条生命周期跑完，诊断通道必须为空（四次真机 bug 全是「抛错被吞」）', async () => {
+    // □ 为什么需要这条闸门（而不是再修一个具体 bug）
+    // 四轮真机复测抓到的四个 P0，形态完全不同，根因却是同一个：
+    //   R1 `child is not defined`   —— 变量在别的作用域里
+    //   R2 `listTasks()` 漏 caller  —— 官方签名是 listTasks(caller)
+    //   R3 `agent.session.cwd`      —— 那个字段不存在，恒 undefined
+    //   R4 `const liveAgent = agent` —— 那个回调作用域根本没有 agent 绑定
+    // 四个的**共同表现**都是：功能看起来正常，实际什么都没发生。因为每一处都包在
+    // try/catch 里，抛错被吞成一条 recordDiagnostic，而没人去读诊断通道。
+    // 所以这里不再逐个钉 bug，而是钉一条不变量：**正常路径走完，诊断必须是空的**。
+    // 只要将来任何一处「我以为不会抛」的地方真抛了，这条闸门会当场红。
+    // 注意：只用 recordDiagnostic 判（它是**故障**通道）；recordNote 是正常事实，不算。
+    //
+    // □ 这条闸门**抓不到**什么（诚实的边界，别高估它）：
+    //   R3 那种「读了不存在的字段」（agent.session.cwd → 恒 undefined）**不会抛错**，
+    //   它只是让判据变松。行为层仍然靠 findFrozenHit 的尾段比对兜住了，所以整条闸门绿。
+    //   抓它的只有文本闸门（下面那条 cwd 断言）。可见「零诊断」不是万能的：
+    //   它抓的是**抛错被吞**这一类，抓不到**静默读到 undefined** 那一类。两类都要有断言。
+    const surfaces = new Map(), guards = new Map(), handlers = new Map();
+    const sinkFor = (id) => { if (!surfaces.has(id)) surfaces.set(id, []); return surfaces.get(id); };
+    const guardFor = (id) => { if (!guards.has(id)) guards.set(id, []); return guards.get(id); };
+    const mk = (id) => ({
+      tools: {
+        register: (d) => { sinkFor(id).push(d.name); return () => { const i = sinkFor(id).indexOf(d.name); if (i >= 0) sinkFor(id).splice(i, 1); }; },
+        get: (n) => (sinkFor(id).includes(n) ? { name: n } : undefined),
+        restrict: () => () => {},
+        guard: (fn) => { guardFor(id).push(fn); return () => { const i = guardFor(id).indexOf(fn); if (i >= 0) guardFor(id).splice(i, 1); }; },
+      },
+      systemPrompt: { section: () => () => {}, getSectionOrder: () => 100 },
+    });
+    const tid = 'lc-1', rid = 'lc-root', cid = 'lc-child';
+    const task = { id: tid, revision: 1, subject: 's', description: 'd', status: 'in_progress',
+      ownerName: 'builder-lc', ownerId: cid, blockedBy: [], writeScopes: [],
+      ready: true, writeScopeWarnings: [], acceptanceFiles: ['.probe-tmp/verify-lc/locked.test.mjs'] };
+    const sub = {
+      rootOf: (a) => (a.id === cid ? root : a),
+      namesOf: (a) => (a.id === cid ? { self: 'builder-lc', parent: 'lead' } : { self: 'lead' }),
+      listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {},
+    };
+    const at = { ctx: null, listTasks: (c) => { if (!c || !c.id) throw new TypeError('no caller'); return [task]; }, isEnabled: () => true, setEnabled: async () => {}, config: {} };
+    const root = { id: rid, session: { id: rid, header: { cwd: process.cwd() } }, ctx: mk(rid) };
+    const child = { id: cid, session: { id: cid, header: { cwd: process.cwd(), origin: 'subagent' } }, ctx: mk(cid) };
+    const host = {
+      get: (n) => (n === 'subagents' ? sub : n === 'agentTeams' ? at : n === 'agents' ? { list: () => [root, child] } : undefined),
+      on: (e, fn) => { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(fn); return () => {}; },
+    };
+    host.root = host; at.ctx = host;
+
+    const runtime = await load('runtime.js');
+    const diagBase = runtime.diagnostics().length;
+    const phase = (label) => {
+      const added = runtime.diagnostics().slice(diagBase);
+      assert.deepEqual(added, [], label + ' 之后诊断通道必须为空（有内容 = 某处抛错被 catch 吞了，正是四轮真机 bug 的共同形态）。实际：' + JSON.stringify(added));
+    };
+
+    runtime.watchAgents(host);
+    phase('watchAgents');
+
+    const enabled = await runtime.enable(host, root, {});
+    assert.equal(enabled.ok, true, 'enable 必须成功：' + JSON.stringify(enabled));
+    phase('enable');
+
+    const synced = runtime.forceSyncMember(host, child);
+    assert.equal(synced.ok, true, 'forceSyncMember 必须成功：' + JSON.stringify(synced));
+    phase('forceSyncMember（spawn 主路径）');
+    assert.deepEqual([...sinkFor(cid)].sort(), [...roster.MEMBER_TEAM_TOOL_NAMES].sort(),
+      '队员工具面必须完整，实际：' + JSON.stringify(sinkFor(cid)));
+    // 冻结守卫必须装上且真的拦得住（不能只看「装了几个 guard」）
+    const target = path.resolve('.probe-tmp/verify-lc/locked.test.mjs');
+    const deny = guardFor(cid).map((g) => g({ name: 'edit', arguments: { file_path: target } })).filter((x) => typeof x === 'string');
+    assert.ok(deny.length > 0, '有冻结项时守卫必须真的拦住 edit（不是「注册了一个 guard 就算」）');
+    phase('冻结守卫判定');
+
+    // 跨 turn：真的派发一条 turn/start
+    const evt = handlers.get('session/event') ?? [];
+    for (const fn of evt) { fn(child.session, { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 2 } }); }
+    phase('turn/start');
+    // 守卫在重装之后必须**仍然**拦得住（force 重装是拆了再装，最容易在这里丢）
+    const deny2 = guardFor(cid).map((g) => g({ name: 'edit', arguments: { file_path: target } })).filter((x) => typeof x === 'string');
+    assert.ok(deny2.length > 0, 'turn/start 重装之后冻结守卫必须仍然拦得住');
+    phase('turn/start 后的守卫判定');
+
+    // turn/end、agent/disposed、disable：收尾路径同样不许抛
+    for (const fn of evt) { fn(child.session, { type: 'turn/end', seq: 2, time: Date.now(), data: { reason: { kind: 'done' } } }); }
+    phase('turn/end');
+    const disposed = handlers.get('agent/disposed') ?? [];
+    for (const fn of disposed) { fn({ agent: child }); }
+    phase('agent/disposed');
+    await runtime.disable(host, {});
+    phase('disable');
+    // 负对照：诊断通道真的会记东西（否则上面对空数组是在和空气比）。
+    // recordDiagnostic 没有导出（它只给运行时内部用），所以这里制造一次**真实的内部故障**：
+    // agents.list() 抛错 → liveAgents 会记一条诊断。故意让它在收尾时抛一次。
+    const brokenHost = { ...host, get: (n) => (n === 'agents' ? { list: () => { throw new Error('自检：故意抛'); } } : host.get(n)) };
+    brokenHost.root = brokenHost;
+    runtime.reconcileAgents(brokenHost);
+    assert.ok(runtime.diagnostics().length > diagBase, '诊断通道必须真的能记东西（否则上面的「为空」是在和空气比）');
   });
 
   await check('第四轮真机（session-70779bb1 R4）：诚实报告不许被 evidence/acceptance 规则误伤', async () => {
