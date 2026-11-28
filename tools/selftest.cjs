@@ -3564,6 +3564,45 @@ function functionBodyOf(source, needle) {
     }
   });
 
+  await check('第四轮真机（session-70779bb1 R4）：诚实报告不许被 evidence/acceptance 规则误伤', async () => {
+    // ── 现场（R4 seq=53 → 被拒，seq=58 才成功）──────────────────────────────────
+    // 队员把**全部真实证据**写在 acceptance 里（逐条编号：revision、TEAM_TASK_BLOCKED 原文、
+    // Created file、read 读回、edit 被拒原文），evidence 留空 —— 于是被
+    // 「completed 必须有 evidence」拒了一次。**我们在惩罚写法不同，不是没证据。**
+    // 反过来也一样：只给 evidence（真实命令与输出）却被 P0-B 的 acceptance 规则拒。
+    // 这两个方向都必须放行，同时「只发一句做完了」仍然要拒。
+    const tools = await load('tools.js');
+    // ① 复刻 R4 seq=53 的真实参数（acceptance 有逐条证据、evidence 空）。
+    const r4Acceptance = [
+      '1) team_task_list：task-4 revision=2，status=in_progress，owner=builder-r4。',
+      '2) team_task_update action=claim（expected_revision=2）→ TEAM_TASK_BLOCKED：owner builder-r4，不重复 claim。',
+      '3) write ok.mjs → Created file。',
+      '4) read ok.mjs → 第 1 行 export const ok = 1;（total 1 lines）。',
+      '5) edit locked.test.mjs → 被冻结守卫拒绝，未绕过。',
+    ].join('\n');
+    const r4 = tools.validateReport({
+      status: 'completed', summary: 'R4 终检按指令完成', task_id: 'task-4',
+      acceptance: r4Acceptance, unresolved: ['edit 被拒（预期）'], changed_files: ['ok.mjs'],
+    });
+    assert.equal(r4.evidence.length, 0, '夹具应当没有 evidence（复刻真机）');
+    assert.ok(r4.acceptance.length > 100);
+    // ② 反方向：只给 evidence、不给 acceptance 也必须过。
+    const onlyEvidence = tools.validateReport({
+      status: 'completed', summary: 'x', evidence: ['node -e "1+1" => 2', 'lib/tools.js:481 只改了这一处'],
+    });
+    assert.ok(onlyEvidence.evidence.length === 2);
+    // ③ 两者都空：仍然要拒（这是唯一真正要拦的形状）。
+    assert.throws(() => tools.validateReport({ status: 'completed', summary: '做完了' }), /证据/u,
+      '什么都不给的 completed 必须仍然被拒');
+    // ④ 空泛的 acceptance（短且无证据特征）也不算 —— 与「做完了」同罪。
+    assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', acceptance: '都好了' }), /证据/u,
+      '空泛的一句「都好了」不算证据');
+    // ⑤ 明确说没跑，仍然不许 completed。
+    assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', evidence: ['not run'], acceptance: 'not run（环境没装）' }), /没有.?跑|矛盾/u);
+    // ⑥ blocked 仍然允许什么都不给（诚实通道不许被收紧）。
+    assert.equal(tools.validateReport({ status: 'blocked', summary: '等外部条件' }).acceptance, tools.NOT_VERIFIED_ACCEPTANCE);
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
@@ -4567,7 +4606,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:1954-1959）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:1991-1996）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
