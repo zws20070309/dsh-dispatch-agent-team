@@ -3078,6 +3078,73 @@ function functionBodyOf(source, needle) {
     assert.ok(scribeMentions <= 1, '「定下来就派 scribe」在 PLAYBOOK 里出现了 ' + scribeMentions + ' 次 —— 同一条动作不该写两遍');
   });
 
+  await check('verify 技能：SKILL.md 合法、能注册进目录、且 preset 那两行没被拆掉（P1-C）', async () => {
+    // ── 为什么（VERIFICATION-PROPOSALS P1-C）──────────────────────────────────
+    // VERIFY.md 内容早就写好了，但原文是「把下面整段贴给 Lead」——要求**人类**手动粘贴。
+    // 模型不会自己去读它。技能是懒加载的（目录里只有 name+description），
+    // 所以搬进技能 = 把固定前缀成本变成按需成本，这是本插件提示词预算困境的根本解法。
+    // 机制依据：官方 dsh-skill-office 就是「插件自带技能」的范例（asar 实读）；
+    // 另一半（队员也能用 skill、目录走 user 消息不破坏共享前缀）见 INTERFACES 勘误第 44 条。
+    const skills = await load('skills.js');
+    assert.equal(skills.VERIFY_SKILL_NAME, 'verify');
+    assert.deepEqual(skills.inject, ['skills'], '必须 inject skills，否则 apply 不会被调用');
+
+    // ① 资产真的存在于磁盘，且能解析（描述非空、正文非空）。
+    const skillPath = path.join(__dirname, '..', 'assets', 'verify', 'SKILL.md');
+    assert.ok(existsSync(skillPath), 'assets/verify/SKILL.md 不存在 —— 技能等于没发布');
+    const raw = readFileSync(skillPath, 'utf8');
+    const parsed = skills.parseSkill(raw, skillPath);
+    assert.ok(parsed.description.length > 0, 'description 不能为空（官方会把这个技能从目录里剔除）');
+    assert.ok(parsed.content.length > 500, '技能正文太短，多半是搬运时漏了 VERIFY.md 的正文');
+    // 正文必须真的覆盖那三块「怎么验」的判据，否则只是空壳。
+    for (const must of ['重启 DSH', 'selftest', 'drift-check', '两档工具面', '判过标准']) {
+      assert.ok(parsed.content.includes(must), '技能正文缺少「' + must + '」—— 这是 VERIFY.md 的核心内容');
+    }
+
+    // ② frontmatter 的三种坏形状都必须被拒（不引 YAML 依赖，纯正则）。
+    assert.throws(() => skills.parseSkill('# 没有 frontmatter', 'x'), /frontmatter/u);
+    assert.throws(() => skills.parseSkill('---\nname: x\n---\n正文', 'x'), /description/u);
+    assert.throws(() => skills.parseSkill('---\nname: x\ndescription:   \n---\n正文', 'x'), /description/u);
+
+    // ③ 候选形状必须与官方 office 那套逐字段一致（宿主要在目录里渲染它）。
+    const candidate = skills.buildCandidate({ description: 'd', directory: '/tmp/skills/verify', rank: 600, provider: 'p' });
+    assert.equal(candidate.name, 'verify');
+    assert.deepEqual(candidate.invocation, { modelInvocable: true, userInvocable: true },
+      '两个开关都要 true：模型能自己加载，用户也能点名调用');
+    assert.equal(candidate.source, 'bundled');
+    assert.equal(candidate.rank, 600, 'rank 必须与官方 BUNDLED_SKILL_RANK 同档（asar 实读为 600）');
+    assert.equal(candidate.resourceBase.kind, 'directory');
+    assert.equal(candidate.locator, path.join('/tmp/skills/verify', 'SKILL.md'));
+
+    // ④ 接线：真的调 registerProvider，且 list() 会返回这一条。
+    let provider;
+    const fakeCtx = { skills: { registerProvider: (factory) => { provider = factory({ invalidate() {} }); return () => {}; } } };
+    skills.apply(fakeCtx);
+    assert.ok(provider !== undefined, 'apply() 必须调用 ctx.skills.registerProvider');
+    assert.equal(provider.name, 'dsh-dispatch-agent-team');
+    const listed = await provider.list();
+    assert.equal(listed.complete, true);
+    assert.equal(listed.candidates.length, 1, 'list() 应当返回恰好一条候选：' + JSON.stringify(listed.candidates));
+    assert.equal(listed.candidates[0].name, 'verify');
+    const loaded = await provider.get(listed.candidates[0]);
+    assert.ok(loaded !== undefined && typeof loaded.content === 'string' && loaded.content.length > 500,
+      'get() 必须返回正文');
+    // 没有 skills 服务的上下文不许抛错（别的 preset 可能没装 skill 两行）。
+    let threw = false;
+    try { skills.apply({}); } catch { threw = true; }
+    assert.equal(threw, false, '没有 skills 服务时必须安静跳过，而不是让插件起不来');
+
+    // ⑤ preset 那两行（skill-filesystem / tool-skill）是技能能被发现的**前提**，不许被拆掉。
+    const presetYml = readFileSync(path.join(__dirname, '..', 'presets', 'dispatch-mode.patch.yml'), 'utf8');
+    for (const row of ['dsh-skill-filesystem', 'dsh-tool-skill']) {
+      assert.ok(presetYml.includes(row), 'preset 里必须保留 ' + row + ' —— 拆掉它技能就静默消失');
+    }
+    // ⑥ 本插件自己那一行也必须注册进 patch，否则 lib/skills.js 永远不会被加载。
+    const patchYml = readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf8');
+    assert.ok(patchYml.includes('@zws/dsh-dispatch-agent-team/skills'),
+      'cordis.patch.yml 必须登记 /skills 那一行，否则技能模块根本不会加载');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门

@@ -58,3 +58,11 @@
         configFile: dispatch-agent-team.json
         maxMembers: 8
 
+    # 插件自带的 verify 技能（P1-C，2026-11-28）。
+    # 单独一行、单独模块（lib/skills.js）：它只 inject ['skills']，挂了也拖不垮主行 ——
+    # 别的 preset 没装 skill-filesystem / tool-skill 时，这一行会安静地什么都不做。
+    # 为什么不把技能塞进主行：主行承担配置读写 / HTTP 路由 / 团队工具安装，
+    # 技能注册失败不该牵连这些；反过来也一样。
+    - id: dispatch-agent-team-skills
+      name: '@zws/dsh-dispatch-agent-team/skills'
+

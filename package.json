@@ -11,6 +11,7 @@
     "./client": "./lib/client.js",
     "./roster": "./lib/roster.js",
     "./playbook": "./lib/playbook.js",
+    "./skills": "./lib/skills.js",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
@@ -19,6 +20,7 @@
     "tools",
     "presets",
     "locale",
+    "assets",
     "cordis.patch.yml",
     "icon.svg",
     "README.md",

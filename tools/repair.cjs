@@ -224,6 +224,10 @@ const PACKAGE_FILES = [
   'lib/ops-adapter.js',
   'lib/member-rows.js',
   'lib/team-api.js',
+  // P1-C（2026-11-28）：插件自带的 verify 技能 —— 模块 + 正文都要随包走，
+  // 少任何一个，技能在安装副本里会静默消失（宿主读不到 SKILL.md 就把它从目录里剔除）。
+  'lib/skills.js',
+  'assets/verify/SKILL.md',
   'tools/drift-check.cjs',
   'tools/selftest.cjs',
   'tools/ops-enable.cjs',

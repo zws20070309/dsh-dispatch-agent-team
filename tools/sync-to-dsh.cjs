@@ -95,6 +95,8 @@ const FILES = [
   'lib/ops-adapter.js',
   'lib/member-rows.js',
   'lib/team-api.js',
+  'lib/skills.js',
+  'assets/verify/SKILL.md',
   'tools/drift-check.cjs',
   'tools/selftest.cjs',
   'tools/ops-enable.cjs',
