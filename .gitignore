@@ -48,3 +48,4 @@ MAINTAINER-NOTES.md
 
 # zcode 工作流运行缓存（本地工具产生，含一次性 run id，不属于源码）
 /.zcode/
+.git-msg-tmp.txt
