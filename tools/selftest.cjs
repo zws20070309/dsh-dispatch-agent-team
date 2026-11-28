@@ -4041,7 +4041,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:1863-1868）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:1899-1904）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
@@ -4096,6 +4096,8 @@ function functionBodyOf(source, needle) {
     const byM = new Map(memberDefs.map((d) => [d.name, d]));
     for (const [name, args] of [
       ['report_result', { status: 'completed', summary: 'done', evidence: ['x'], acceptance: 'y', unresolved: [] }],
+      // P0-B 的负对照：不提供 acceptance 的 blocked 也必须过 schema（诚实通道不许被收紧）。
+      ['report_result', { status: 'blocked', summary: 'blocked-by-design', evidence: [], unresolved: ['等外部条件'] }],
       ['ask_lead', { question: 'which?' }],
     ]) {
       const def = byM.get(name);
@@ -5926,6 +5928,25 @@ function functionBodyOf(source, needle) {
 
   if (tools !== undefined) await check('report_result：completed 必须带证据，未决项/长度上限被强制', () => {
     assert.throws(() => tools.validateReport({ status: 'completed', summary: '做完了' }), /evidence/u);
+    // ── P0-B（2026-11-28）：completed 必须带**显式**验收结论 ─────────────────────
+    // 报的是同一份返回值里的语义自相矛盾：status 的 schema 描述是 done and verified，
+    // 而 acceptance 缺省会渲染成「未提供（按未验证处理）」。
+    assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', evidence: ['e'] }), /acceptance/u,
+      'completed 不带 acceptance 必须被拒（旧行为是静默填「按未验证处理」）');
+    assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', evidence: ['e'], acceptance: '  ' }), /acceptance/u,
+      '空白 acceptance 等同于没给');
+    // 「没跑」的说法 + completed = 矛盾，必须拒。
+    for (const notRun of ['not run', 'not run (环境没装)', '没有跑', '未运行', '未执行']) {
+      assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', evidence: ['e'], acceptance: notRun }), /没有.?跑|矛盾/u,
+        `acceptance=「${notRun}」不该被当作 completed（诚实但矛盾）`);
+    }
+    // 负对照：blocked / needs_decision **仍然允许**不提供 acceptance ——
+    // 「诚实地报未验证」不该被惩罚（这是本插件一直在保护的行为）。
+    assert.equal(tools.validateReport({ status: 'blocked', summary: 'x' }).acceptance, tools.NOT_VERIFIED_ACCEPTANCE);
+    assert.equal(tools.validateReport({ status: 'needs_decision', summary: 'x' }).acceptance, tools.NOT_VERIFIED_ACCEPTANCE);
+    // 负对照 2：跑过但没写细节 → 仍然算 completed（不要误伤）。
+    const ranOk = tools.validateReport({ status: 'completed', summary: 'x', evidence: ['e'], acceptance: '跑过了，12 passed' });
+    assert.equal(ranOk.acceptance, '跑过了，12 passed');
     assert.throws(() => tools.validateReport({ status: 'nope', summary: 'x' }), /status/u);
     assert.throws(() => tools.validateReport({ status: 'blocked', summary: '' }), /summary/u);
     assert.throws(() => tools.validateReport({ status: 'blocked', summary: 'x', evidence: 'not-array' }), /数组/u);

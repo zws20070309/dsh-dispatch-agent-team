@@ -2766,11 +2766,11 @@ async function main() {
         include: roster.MEMBER_TEAM_TOOL_NAMES,
       }).find((definition) => definition.name === roster.REPORT_TOOL_NAME);
       const withBoardResult = await withBoard.execute(
-        { status: 'completed', summary: '做完了', evidence: ['true → 0'], unresolved: [] },
+        { status: 'completed', summary: '做完了', evidence: ['true → 0'], acceptance: 'true → 0', unresolved: [] },
         { agent: { id: 'scout-agent' } },
       );
       const noBoardResult = await reportTool.execute(
-        { status: 'completed', summary: '做完了', evidence: ['true → 0'], unresolved: [] },
+        { status: 'completed', summary: '做完了', evidence: ['true → 0'], acceptance: 'true → 0', unresolved: [] },
         { agent: { id: 'scout-agent' } },
       );
       check('report_result：任务还挂在 in_progress 时，顶层 nextAction 必须点名下一步（不许只埋进 diagnostics）', () => {
@@ -2815,7 +2815,7 @@ async function main() {
       });
       const failingTool = failingTools.find((definition) => definition.name === 'report_result');
       const failed = await failingTool.execute(
-        { status: 'completed', summary: '投不出去', evidence: ['证据'], unresolved: [], changed_files: [] },
+        { status: 'completed', summary: '投不出去', evidence: ['证据'], acceptance: '证据', unresolved: [], changed_files: [] },
         { agent: { id: 'scout-agent' } },
       );
       check('report_result：投递失败时记录里留下 delivered=false（不再假显示成一条正常汇报）', () => {
@@ -2828,13 +2828,20 @@ async function main() {
       });
     }
 
-    let rejected = false;
+    let rejected = '';
     try {
       await reportTool.execute({ status: 'completed', summary: '做完了' }, { agent: { id: 'scout-agent' } });
-    } catch {
-      rejected = true;
+    } catch (error) {
+      rejected = error && error.message ? error.message : String(error);
     }
-    check('report_result：completed 但没有 evidence → 直接拒绝（不产生空报告）', () => (rejected ? true : '竟然通过了'));
+    // ⚠️ P0-B 之后这里有两个可能的原因（缺 evidence / 缺 acceptance），
+    // 这条闸门声称测的是 **evidence**，就必须钉住拒绝理由里真的是 evidence，
+    // 否则会被新的 acceptance 校验抢先拦下而名不副实（闸门测错了东西 = 假绿）。
+    check('report_result：completed 但没有 evidence → 直接拒绝（不产生空报告）', () => {
+      if (rejected === '') return '竟然通过了';
+      if (!/evidence/u.test(rejected)) return '拒绝理由不是 evidence（被别的校验抢先拦下了）：' + rejected;
+      return true;
+    });
 
   // ── 2026-10-04 新增三件套：broadcast_message / ask_lead / list_agents 的截断标注 ────────────
   const broadcastTool = leadDefinitions.find((definition) => definition.name === roster.BROADCAST_TOOL_NAME);
