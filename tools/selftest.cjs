@@ -3062,6 +3062,22 @@ function functionBodyOf(source, needle) {
     assert.ok(/function skipCheck\(reason\)/u.test(source), 'skipCheck 必须仍然存在：不适用要用它显式表达');
   });
 
+  await check('PLAYBOOK：接管后仍不过必须交人，且不许与「两轮接管」重复（P1-F）', () => {
+    // 缺口：lib/ 里 grep human|escalate|三轮|交给人 全部 0 命中 —— 只有「连续两轮返工仍不过
+    // => 自己接管」，**接管之后没有出口**。此时 Lead 同时是验收标准的作者、裁决者与修理工，
+    // 文章「Code owners write their own checks」与「one reviewer, multiple rounds」都指向
+    // 这个性质：三者合一，验收就独立不了。
+    // 保留现有的两轮接管（那是有意的成本设计，针对「队员能力不足」），只补「接管后仍不过」这一段。
+    assert.ok(/接管后仍不过就交人/u.test(playbook.PLAYBOOK),
+      'PLAYBOOK 必须写明「接管后仍不过就交人」—— 否则 Lead 会无限自己修');
+    assert.ok(/ask_user_question/u.test(playbook.PLAYBOOK), '交人的手段必须是 ask_user_question（能被用户看到并回答）');
+    // 两轮接管那条不许被这次改动挤掉。
+    assert.ok(/连续两轮返工仍不过/u.test(playbook.PLAYBOOK), '「连续两轮返工仍不过 => 接管」这条不许丢');
+    // 术语固化的动作只许写一次（2026-11-28 合并：§一 与 §六 本来各写一遍，属于可删的重复）。
+    const scribeMentions = (playbook.PLAYBOOK.match(/定下来就派.*scribe|术语与(不可逆)?取舍\*\*定下来就派/gu) ?? []).length;
+    assert.ok(scribeMentions <= 1, '「定下来就派 scribe」在 PLAYBOOK 里出现了 ' + scribeMentions + ' 次 —— 同一条动作不该写两遍');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
