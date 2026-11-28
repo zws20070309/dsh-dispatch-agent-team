@@ -363,6 +363,13 @@ export function memberIdleMs(agentId, now?);       // 距上次活动多少毫�
 export function memberActivity();                  // 快照 Map<agentId, 时间戳>
 export function recordAcceptanceFiles(taskId, files); // 任务 id -> 冻结验收文件（P0-A，2026-11-28）。
 export function acceptanceFilesOf(taskId);         // -> string[]；没有记录时是**空数组**（不是 undefined）
+export function reinstallFrozenGuard(ctx, agent);   // 按**当前**任务板重装该队员的冻结守卫；
+                                            //   -> {ok, installed?, frozen?, reason?}
+                                            //   为什么必须单独存在：spawn 的真实顺序是
+                                            //   建队员 -> forceSyncMember（装工具面）-> reassign 绑任务，
+                                            //   而冻结集靠在办任务的 owner 认领 —— 装工具面那一刻任务还没绑，
+                                            //   守卫装不上且之后没有任何重装触发，口子会永久关着。
+                                            //   tools.js 在 reassign 成功后调它（有闸门钉住这个顺序）。
                                             //   为什么自己记一份：官方 createTask/updateTask 只认它自己那几个键，
                                             //   塞新键要么被丢要么报错。进程内即可 —— 它的用途是保护**正在跑**的队员。
                                             //   runtime 的冻结守卫与 tools.js 的返回值回填读同一份账本；

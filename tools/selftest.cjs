@@ -3374,6 +3374,34 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(dangling, [], '这些章节指针指向了不存在的章节：' + dangling.join(' | '));
   });
 
+  await check('冻结守卫的**时序**：reassign 之后必须重装，否则 spawn 时它永远装不上（P0-A 修复）', () => {
+    // ── 这条闸门钉的是一个**我在真机验收前自己查出来的口子** ──────────────────
+    // spawn_teammate 的真实顺序是：建队员 -> forceSyncMember（装工具面）-> reassign 绑任务。
+    // 而冻结集靠「在办任务的 owner」认领 —— 装工具面那一刻任务**还没绑**，
+    // 于是 frozen 为空、守卫装不上；而 reassign 之后**没有任何重装触发**，
+    // 口子永久关着：P0-A 在真机上等于没做（探针实测 guards added=1，只有 deny 那道）。
+    // 修法：runtime 出 reinstallFrozenGuard，tools.js 在 reassign 成功后调它。
+    const toolsSrc = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① runtime 必须导出它，且装进 runtimeApi 门面（缺键 = 静默失效）。
+    assert.ok(/export function reinstallFrozenGuard\(ctx, agent\)/u.test(runtimeSrc),
+      'runtime.js 必须导出 reinstallFrozenGuard');
+    assert.ok(/^\s+reinstallFrozenGuard,\s*$/mu.test(runtimeSrc),
+      'reinstallFrozenGuard 必须登记进 runtimeApi 门面（否则 tools.js 拿不到 = 静默失效）');
+    // ② tools.js 必须在 reassign 之后调它，而不是在 forceSyncMember 那一段。
+    const reassignAt = toolsSrc.indexOf("action: 'reassign'");
+    const reinstallAt = toolsSrc.indexOf('runtime.reinstallFrozenGuard(');
+    assert.ok(reassignAt > 0, 'tools.js 里找不到 reassign 的调用');
+    assert.ok(reinstallAt > 0, 'tools.js 没有在 reassign 之后调 reinstallFrozenGuard —— 冻结守卫在真机上会永远装不上');
+    assert.ok(reinstallAt > reassignAt, 'reinstallFrozenGuard 必须排在 reassign **之后**（那一刻任务才绑给队员，冻结集才非空）');
+    // ③ 重装必须能卸载旧守卫，否则每绑一次就叠一道，同一份冻结集被判 N 次。
+    assert.ok(/function uninstallFrozenGuard\(scoped\)/u.test(runtimeSrc), 'runtime 必须有 uninstallFrozenGuard');
+    assert.ok(/uninstallFrozenGuard\(scoped\);\s*\n\s*const disposer = scoped\.tools\.guard/u.test(runtimeSrc),
+      'installFrozenGuard 必须在注册新守卫**之前**先卸载旧的 —— 否则重装会叠加');
+    assert.ok(/frozenGuardDisposers\.set\(scoped, disposer\)/u.test(runtimeSrc),
+      '新 disposer 要记账进 frozenGuardDisposers，否则下一次重装卸不掉');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
@@ -4377,7 +4405,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:1899-1904）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:1922-1927）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
