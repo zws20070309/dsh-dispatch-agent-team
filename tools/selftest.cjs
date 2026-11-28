@@ -3599,6 +3599,131 @@ function functionBodyOf(source, needle) {
     }
   });
 
+  await check('第六轮真机 R6（子会话 ddf299fb）：agent/disposed 清空账本后，turn/start 重装必须仍然可达', async () => {
+    // ── 现场（真机原文，子会话 ddf299fb，不是推测）────────────────────────────
+    // seq=14  turn1 请求头 164 工具
+    // seq=25  turn1 step2 团队工具装上（+report_result 等 6 个，-10 个）
+    // seq=28  report_result 成功（第一轮交付）
+    // seq=34  turn/end（completed）
+    // seq=35  session/end-seed
+    // seq=43  **turn2 请求头又回到 164 工具**（团队 6 个全没了）
+    // seq=44  developer/message +[ask_user_question, create_goal, subagent …] 官方全套装回来
+    // seq=46  edit 冻结文件 —— **真的成功了**（守卫也没了）
+    // seq=70  report_result → Error: unknown tool "report_result"
+    //
+    // 根因（官方 asar 实读 dsh-subagent/lib/index.js）：
+    //   :2064-2105 watchLocalSettlement 等到 agent.whenIdle() → 判 settlementState
+    //   → runMaintenance(() => close(activation, finishDisposal))
+    //   :2153  finishDisposal 里 await activation.handle.dispose() —— **销毁整个成员作用域**
+    //   :2165 resident.delete(childId)
+    // 于是我们收到 agent/disposed → disposeInstalled 把 state.installed 这条清掉。
+    // 下一个 turn 宿主重建作用域，而重装逻辑原来排在
+    //   const entry = state.installed.get(agentId);
+    //   if (entry === undefined …) return;
+    // **之后** —— 账本刚被清空 ⇒ 提前 return ⇒ 重装永远执行不到，
+    // 而且诊断通道是空的（它压根没跑），所以看起来「什么都没发生」。
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① 源码结构：重装分支必须排在账本过滤之前。
+    const resyncAt = runtimeSrc.indexOf('if (event.type === \'turn/start\')');
+    const ledgerAt = runtimeSrc.indexOf('const entry = state.installed.get(agentId);', resyncAt - 4000);
+    assert.ok(resyncAt > 0 && ledgerAt > 0, '找不到 turn/start 重装分支或账本过滤行');
+    assert.ok(resyncAt < ledgerAt, '跨 turn 重装必须排在账本过滤之前 —— 排在后面时账本一旦被清空就永远进不来');
+    // ② 更硬的一条：turn/start 重装**不许**依赖 state.installed 存在。
+    const between = runtimeSrc.slice(resyncAt, ledgerAt);
+    assert.ok(!/state\.installed\.get\(agentId\)[^)]*\)\s*\)\s*return/u.test(between),
+      'turn/start 重装块里不许出现「账本没有就直接 return」—— 那正是本 bug 的形态');
+    assert.ok(/isTeammateAgent\(/u.test(between),
+      '必须用不依赖账本的 isTeammateAgent() 判身份（账本此时已被 agent/disposed 清空）');
+    assert.ok(/known === undefined/u.test(between),
+      '账本为空本身就是重装的理由之一（宿主重建过作用域），必须显式写出来');
+    // ③ 行为验证：完整复刻 turn1 → turn/end → agent/disposed → 作用域清空 → turn2
+    {
+      const handlers = new Map();
+      const surfaces = new Map();
+      const guards = new Map();
+      const sinkFor = (id) => { if (!surfaces.has(id)) surfaces.set(id, []); return surfaces.get(id); };
+      const guardFor = (id) => { if (!guards.has(id)) guards.set(id, []); return guards.get(id); };
+      const mk = (id) => ({
+        tools: {
+          register: (d) => { sinkFor(id).push(d.name); return () => { const i = sinkFor(id).indexOf(d.name); if (i >= 0) sinkFor(id).splice(i, 1); }; },
+          get: (n) => (sinkFor(id).includes(n) ? { name: n } : undefined),
+          restrict: () => () => {},
+          guard: (fn) => { guardFor(id).push(fn); return () => { const i = guardFor(id).indexOf(fn); if (i >= 0) guardFor(id).splice(i, 1); }; },
+        },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 100 },
+      });
+      const tid = 'task-5', rid = 'root-r6', cid = 'child-r6';
+      const task = { id: tid, revision: 2, subject: 's', description: 'd', status: 'in_progress',
+        ownerName: 'builder-r6', ownerId: cid, blockedBy: [], writeScopes: [],
+        ready: true, writeScopeWarnings: [], acceptanceFiles: ['.probe-tmp/verify6/locked.test.mjs'] };
+      const sub = {
+        rootOf: (a) => (a.id === cid ? root : a),
+        namesOf: (a) => (a.id === cid ? { self: 'builder-r6', parent: 'lead' } : { self: 'lead' }),
+        listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {},
+      };
+      const at = { ctx: null, listTasks: (c) => { if (!c || !c.id) throw new TypeError('no caller'); return [task]; }, isEnabled: () => true, setEnabled: async () => {}, config: {} };
+      const root = { id: rid, session: { id: rid, header: { cwd: process.cwd() } }, ctx: mk(rid) };
+      const child = { id: cid, session: { id: cid, header: { cwd: process.cwd(), origin: 'subagent' } }, ctx: mk(cid) };
+      const host = {
+        get: (n) => (n === 'subagents' ? sub : n === 'agentTeams' ? at : n === 'agents' ? { list: () => [root, child] } : undefined),
+        on: (e, fn) => { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(fn); return () => {}; },
+      };
+      host.root = host; at.ctx = host;
+      const runtime = await load('runtime.js');
+      // ⚠️ watchAgents 是**幂等且只订阅一次**的（state.watch 已存在就直接 return），
+      // 而前面几条闸门已经在同一个 runtime 模块上订阅过了。不先拆掉的话，这里拿到的
+      // handlers 是空的 —— 闸门会因为「没订阅到 agent/disposed」而假绿/假红
+      //（我自己就被它骗过一次：disposed 监听器数 = 0）。
+      // disposeAll() 会退订并清空账本，正是这个用例要的「干净起点」。
+      runtime.disposeAll();
+      const diagBase = runtime.diagnostics().length;
+      runtime.watchAgents(host);
+      await runtime.enable(host, root, {});
+      runtime.forceSyncMember(host, child);
+      const target = path.resolve('.probe-tmp/verify6/locked.test.mjs');
+      const deny = () => guardFor(cid).map((g) => g({ name: 'edit', arguments: { file_path: target } })).filter((x) => typeof x === 'string').length;
+      assert.deepEqual([...sinkFor(cid)].sort(), [...roster.MEMBER_TEAM_TOOL_NAMES].sort(), 'turn1 工具面必须完整');
+      assert.ok(deny() > 0, 'turn1 守卫必须拦得住');
+
+      const evt = () => handlers.get('session/event') ?? [];
+      for (const fn of evt()) fn(child.session, { type: 'turn/end', seq: 34, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } });
+      // 真机里紧接着是 agent/disposed（finishDisposal → handle.dispose()）
+      for (const fn of handlers.get('agent/disposed') ?? []) fn({ agent: child });
+      assert.equal(sinkFor(cid).length, 0, 'agent/disposed 之后作用域应当被清空（这是官方行为，不是我们能阻止的）');
+      // 宿主重建作用域：全新的空面
+      surfaces.set(cid, []); guards.set(cid, []);
+
+      // ── 关键断言：turn 2 开始时，工具面与冻结守卫**都必须回来** ──
+      for (const fn of evt()) fn(child.session, { type: 'turn/start', seq: 37, time: Date.now(), data: { turn: 2 } });
+      assert.deepEqual([...sinkFor(cid)].sort(), [...roster.MEMBER_TEAM_TOOL_NAMES].sort(),
+        'turn2 工具面必须被重装回来（真机 seq=43/70 就是这里丢的），实际：' + JSON.stringify(sinkFor(cid)));
+      assert.ok(deny() > 0, 'turn2 冻结守卫必须被一并重装回来（真机 seq=46 的 edit 就是在这里写成功的）');
+      // ③ 守卫必须**逐个**核对，不能只看「有几个 guard」：真机里守卫数量曾经是 1，
+      //    而那个 1 是工具兜底守卫，冻结守卫压根没装（我自己的探针被骗过一次）。
+      //    判据只看行为：冻结文件的 edit **必须**被拒。
+      assert.ok(guardFor(cid).length >= 2,
+        'turn2 应当有工具兜底守卫 + 冻结守卫两道，实际 ' + guardFor(cid).length + ' 道');
+      // ④ 负对照：写域内文件不许被拦（否则就是把队员写成哑巴）
+      const okDenied = guardFor(cid)
+        .map((g) => g({ name: 'edit', arguments: { file_path: path.resolve('.probe-tmp/verify6/ok.mjs') } }))
+        .filter((x) => typeof x === 'string');
+      assert.deepEqual(okDenied, [], '写域内文件不许被冻结守卫拦（会变成「什么都写不了」）');
+      // ⑤ 拒绝理由必须点名文件并给出出路（真机要求：能被队员据以行动）
+      const reason = guardFor(cid)
+        .map((g) => g({ name: 'edit', arguments: { file_path: target } }))
+        .find((x) => typeof x === 'string');
+      assert.ok(/locked\.test\.mjs/u.test(reason), '拒绝理由必须点名具体文件，实际：' + String(reason).slice(0, 120));
+      assert.ok(/unresolved/u.test(reason), '拒绝理由必须给出路（写进 unresolved 让 Lead 判），实际：' + String(reason).slice(0, 200));
+      const diag = runtime.diagnostics().slice(diagBase);
+      assert.deepEqual(diag, [], '这条路径不许抛错被吞（吞了就变成「什么都没发生」）。实际：' + JSON.stringify(diag));
+      // ② 负对照：非队员（root 自己）的 turn/start 不许被塞团队工具面
+      const rootBefore = [...sinkFor(rid)].sort();
+      for (const fn of evt()) fn(root.session, { type: 'turn/start', seq: 900, time: Date.now(), data: { turn: 9 } });
+      assert.deepEqual([...sinkFor(rid)].sort(), rootBefore, 'Lead 的 turn/start 不许触发成员工具面安装');
+      await runtime.disable(host, {});
+    }
+  });
+
   await check('通用不变量：团队整条生命周期跑完，诊断通道必须为空（四次真机 bug 全是「抛错被吞」）', async () => {
     // □ 为什么需要这条闸门（而不是再修一个具体 bug）
     // 四轮真机复测抓到的四个 P0，形态完全不同，根因却是同一个：
