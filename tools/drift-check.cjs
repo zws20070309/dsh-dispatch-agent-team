@@ -188,8 +188,9 @@ const results = [];
  *   * 返回 true            -> PASS
  *   * 返回**非空字符串**    -> FAIL（字符串就是原因）
  *   * 返回 skipCheck(...)   -> SKIP：既不算过也不算失败，单列计数
- *   * 什么都不返回          -> 仍按 PASS，但会打一条告警：漏写 return 的检查是**假绿灯**，
- *                             旧版把它静默当成通过（P2-19 的一条根因）
+ *   * 什么都不返回          -> **FAIL**：漏写 return 的检查是假绿灯，旧版把它静默当成通过
+ *                             （P2-19 的一条根因）。2026-11-28 起直接判失败；
+ *                             真正的「不适用」用 skipCheck(原因) 显式表达，两者分开。
  */
 const SKIP_PREFIX = '\u0000dsh-skip\u0000';
 function skipCheck(reason) {
@@ -226,8 +227,24 @@ function check(name, fn) {
       results.push({ name, ok: true, skipped: true, detail: outcome.slice(SKIP_PREFIX.length) });
       return;
     }
+    // ── 漏写 return = 失败，不是 PASS（2026-11-28，P2-H）────────────────────────
+    // 旧行为：什么都不返回 -> ok:true + 打一个 missingReturn 标记。
+    // 危害：一条**忘写 return 的检查等于没写，却报绿**——这让「新增一条闸门」这个动作
+    // 可以静默失效，而「教训 -> 可跑断言」正是本仓库最强的治理律（selftest.cjs 里有
+    // 同名注释写的那个选择）。它与本仓库自己的变异测试纪律也矛盾。
+    //
+    // 切换前按 observe 纪律数过存量：本机 106 条检查里 missingReturn = **0**，
+    // 所以切成失败不会误伤任何现有闸门；真正的「不适用」有一等表达 skipCheck()，
+    // 两者从此分得开。
     if (outcome === void 0) {
-      results.push({ name, ok: true, detail: '', missingReturn: true });
+      results.push({
+        name,
+        ok: false,
+        missingReturn: true,
+        detail: '该检查没有显式返回值。检查必须 return true 表达通过，'
+          + '或 return 一个非空字符串表达失败原因；确实不适用时用 skipCheck(原因)。'
+          + '（旧版把漏写 return 静默当作 PASS，等于让闸门可以空转）',
+      });
       return;
     }
     results.push({ name, ok: outcome === true, detail: outcome === true ? '' : String(outcome) });

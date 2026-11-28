@@ -3038,6 +3038,30 @@ function functionBodyOf(source, needle) {
     await pump.idle();
   });
 
+  await check('drift-check：漏写 return 的检查必须判失败，不许再静默当作通过（P2-H）', () => {
+    // 旧行为（:208-210）把 outcome === void 0 记成 { ok: true, missingReturn: true }，
+    // 于是**一条忘写 return 的闸门等于没写，却报绿** —— 这让「新增一条闸门」可以静默失效，
+    // 直接击穿本仓库「教训 -> 可跑断言」这条最强的治理律。
+    // 这条闸门把那次修改钉住，防止有人把它改回去。
+    const source = readFileSync(path.join(__dirname, 'drift-check.cjs'), 'utf8');
+    const body = functionBodyOf(source, 'function check(name, fn) {');
+    assert.ok(body !== '', 'drift-check.cjs 里找不到 check(name, fn) 的定义');
+    const missingReturnBlock = /outcome === void 0[\s\S]{0,600}?ok:\s*false/u.test(body);
+    assert.ok(missingReturnBlock,
+      'drift-check 的 check() 必须把「什么都不返回」判成 ok:false —— '
+      + '旧版是 ok:true + missingReturn 标记，那等于让漏写 return 的闸门静默空转');
+    // 反向：**只在缺返回值那个分支里**不许出现 ok:true。
+    // ⚠️ 第一版我写成 /ok:\s*true[^}]{0,200}missingReturn/，它误命中了上面那条
+    // skipCheck 分支（ok:true + skipped）—— 正则跨过了对象边界。闸门自己先红了一次，
+    // 说明这类"宽松正则扫源码"的断言必须把范围限定在目标分支内。
+    const voidBranch = /if \(outcome === void 0\) \{([\s\S]{0,700}?)\n    \}/u.exec(body);
+    assert.ok(voidBranch !== null, 'check() 里找不到「outcome === void 0」的分支');
+    assert.ok(!/ok:\s*true/u.test(voidBranch[1]),
+      '「outcome === void 0」分支里仍然写着 ok:true —— 漏 return 又被当成通过了');
+    // 「不适用」必须有自己的一等表达（skipCheck），否则两种情形会再次混在一起。
+    assert.ok(/function skipCheck\(reason\)/u.test(source), 'skipCheck 必须仍然存在：不适用要用它显式表达');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
