@@ -3245,6 +3245,88 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(withFiles.acceptanceFiles, ['test/a.test.js']);
   });
 
+  await check('不变量：文本截断/有界渲染在**生成式输入**下永不劈开代理对、永不超界（P1-D）', async () => {
+    // ── 为什么用生成式输入（VERIFICATION-PROPOSALS P1-D）───────────────────────
+    // 文章：Property libraries keep agents honest by using edge cases that arent created
+    // with the same bias as the agent that created the original code.
+    // 本仓库的固定样例带着作者的偏置：我写样例时想的正是我以为的实现，
+    // 所以我想不到的边界，样例里也不会有。
+    //
+    // **但不引 fast-check**：selftest 有一条闸门钉着「纯逻辑模块只许 import node: 与 ./」，
+    // 动机是「在没有安装期 junction 的机器上也能直接跑」。引测试依赖会破坏这个性质。
+    // 所以用手写的**确定性**生成器（seeded 线性同余 + 边界值表）：
+    // 拿到文章要的「非作者偏置的输入」，且失败可复现（不会变成文章警告的 flaky）。
+    const clip = await load('text-clip.js');
+    // 线性同余：参数取自 Numerical Recipes，确定性、可复现。
+    let seed = 20261128;
+    const nextRandom = () => {
+      seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const pick = (list) => list[Math.floor(nextRandom() * list.length)];
+    // 字母表刻意混入：ASCII、BMP 中文、emoji（代理对）、组合附加符、控制字符。
+    const ALPHABET = ['a', 'Z', '9', ' ', '中', '文', '😀', '🎯', '👨‍👩‍👧‍👦', '\u0301', '\u0000', '\n', '…', '\uFFFD'];
+    const randomText = (maxLen) => {
+      const len = Math.floor(nextRandom() * maxLen);
+      let out = '';
+      for (let i = 0; i < len; i += 1) out += pick(ALPHABET);
+      return out;
+    };
+    /** 孤立代理项检测：任何 0xD800-0xDBFF 后面必须紧跟 0xDC00-0xDFFF，反之亦然。 */
+    const hasLoneSurrogate = (text) => {
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = text.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const bounds = [0, 1, 2, 3, 7, 16, 64, 200, 999];
+    const problems = [];
+    for (let round = 0; round < 300; round += 1) {
+      const text = randomText(200);
+      const max = pick(bounds);
+      // ① sliceCodeUnitsSafely：长度 ≤ max，且不含孤立代理项。
+      const cut = clip.sliceCodeUnitsSafely(text, max);
+      if (cut.length > max) problems.push(`slice 超界 len=${cut.length} max=${max}`);
+      if (hasLoneSurrogate(cut)) problems.push('slice 劈开了代理对：' + JSON.stringify(cut.slice(-4)));
+      // ② 未超长时必须逐字原样（幂等/恒等）。
+      if (text.length <= max && cut !== text) problems.push('未超长却改了内容');
+      // ③ clipText：长度 ≤ max + 1（省略号那一个码元），且超长时必然以省略号结尾。
+      const clipped = clip.clipText(text, max);
+      if (clipped.length > max + 1) problems.push(`clip 超界 len=${clipped.length} max=${max}`);
+      if (text.length > max && !clipped.endsWith('…')) problems.push('超长却没有省略号');
+      if (text.length <= max && clipped !== text) problems.push('未超长却被加了标记');
+      if (hasLoneSurrogate(clipped)) problems.push('clip 劈开了代理对');
+      // ④ describeValue：永不抛、永不空串、长度有界。
+      for (const value of [text, { a: 1 }, [1, 2, 3], 42, null, undefined, Symbol('x'), Object.create(null)]) {
+        let rendered;
+        try { rendered = clip.describeValue(value, max === 0 ? 1 : max); } catch (error) {
+          problems.push('describeValue 抛了：' + String(error && error.message));
+          continue;
+        }
+        if (typeof rendered !== 'string' || rendered === '') problems.push('describeValue 返回空串/非字符串');
+        // 有界：正常内容 ≤ max；带「原长」尾巴时最多再多 ~20 字符。
+        if (rendered.length > Math.max(max, 1) + 24) problems.push(`describeValue 超界 len=${rendered.length}`);
+        // 它被用在**报错路径**上，所以自己也必须不劈代理对。
+        if (hasLoneSurrogate(rendered)) problems.push('describeValue 劈开了代理对');
+      }
+      if (problems.length > 0) break;
+    }
+    // 反向：朴素的 slice **确实会**劈开代理对 —— 证明上面那些断言在盯真问题。
+    const emojiText = 'a'.repeat(9) + '😀' + 'b'.repeat(9);
+    assert.equal(hasLoneSurrogate(emojiText.slice(0, 10)), true,
+      '负对照失效：朴素 slice(0,10) 本应切出孤立高代理');
+    assert.equal(clip.sliceCodeUnitsSafely(emojiText, 10).length, 9,
+      '负对照：本实现必须在会劈开代理对时少截一个码元');
+    assert.deepEqual(problems, [], '生成式输入下不变量被破坏：' + problems.slice(0, 4).join(' | '));
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
