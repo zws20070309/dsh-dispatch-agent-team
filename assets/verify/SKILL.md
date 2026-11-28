@@ -135,6 +135,41 @@ node tools/session-probe.cjs --calls --session <会话子串>   # 它的工具�
 node tools/cache-prefix-audit.cjs --all --tail 200           # 缓存命中与断点（按会话滚动）
 ```
 
+### ⚠️ 会话日志里**没有**插件的正向执行证据
+
+`session-probe.cjs` 只解密 `session.v4.jsonl.zstd`，那是**宿主的**会话事件流。
+插件自己的 `recordNote` / `recordDiagnostic` **不进会话日志** —— 它们只落在这两个地方：
+
+```bash
+# ① 状态文件（插件每次 settled / 开团关团 / 队员汇报后刷盘）
+$j = Get-Content "$env:USERPROFILE\.dsh\dispatch-agent-team-status.json" -Raw | ConvertFrom-Json
+$j.notes          # 正常事实（装配回执、重装回执、配置路径…）
+$j.diagnostics    # 故障通道（非空才由页面渲染成红色告警）
+```
+
+② 配置页的信息 / 告警两栏（与状态文件同一份数据）。
+
+**这条区别在验收时会误导人。** 实例：第七轮跨 turn 复测，`--tools` 只看到一条
+`seq=14 initial 160`（第二个 turn 没有请求头变化），看起来像「重装没发生」。
+去状态文件的 `notes` 里一查，原文是：
+
+```
+队员 f87e9c33-…：新 turn 开始时团队工具面不在（缺 9 个 / 账本 已空），已重装
+```
+
+「缺 9 个 / 账本已空」正是根因诊断——**重装分支确实执行了**。
+
+所以判「某条代码路径有没有跑到」时：
+
+| 想看什么 | 去哪看 |
+|---|---|
+| 模型实际拿到了哪些工具 | `session-probe.cjs --tools`（请求头） |
+| 模型实际调了哪些工具 | `session-probe.cjs --calls` |
+| **插件内部某条分支跑没跑** | **状态文件的 `notes` / `diagnostics`** |
+
+> 反过来也成立：`notes` 为空**不等于**没执行过——只记故障的路径失败时才写 diagnostics，
+> 成功时可能是静默的。要钉「一定执行过」，代码里得有一条 `recordNote`（本仓库的重装路径有）。
+
 ## 五、只读体检（不需要人工会话，随时可跑）
 
 ```bash

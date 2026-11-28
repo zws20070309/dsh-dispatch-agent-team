@@ -3100,6 +3100,15 @@ function functionBodyOf(source, needle) {
     for (const must of ['重启 DSH', 'selftest', 'drift-check', '两档工具面', '判过标准']) {
       assert.ok(parsed.content.includes(must), '技能正文缺少「' + must + '」—— 这是 VERIFY.md 的核心内容');
     }
+    // ③ 必须写清「插件自己的正向证据不在会话日志里」（2026-11-28 第七轮真机踩到）。
+    //    现场：跨 turn 复测时 session-probe --tools 只看到一条 initial 160，
+    //    看起来像「重装没发生」；而状态文件的 notes 里明明白白写着
+    //    「新 turn 开始时团队工具面不在（缺 9 个 / 账本 已空），已重装」。
+    //    这个区别不写进技能，下一次验收还会把「看不到」读成「没执行」。
+    for (const must of ['recordNote', 'dispatch-agent-team-status.json', 'notes']) {
+      assert.ok(parsed.content.includes(must),
+        '验收技能必须点明「插件正向证据在状态文件的 notes，不在会话日志」——缺少「' + must + '」');
+    }
 
     // ② frontmatter 的三种坏形状都必须被拒（不引 YAML 依赖，纯正则）。
     assert.throws(() => skills.parseSkill('# 没有 frontmatter', 'x'), /frontmatter/u);
@@ -3206,6 +3215,77 @@ function functionBodyOf(source, needle) {
     assert.ok(/if \(frozen\.length === 0\) return/u.test(fnBody),
       '冻结集为空时必须直接返回、不注册守卫 —— 否则插件会变成不可写');
     assert.ok(/pwsh/u.test(fg.writtenPaths.toString()) === false, 'writtenPaths 里不许出现 pwsh 的路径解析（它无法可靠解析）');
+    // ⑤ cwd 未知时**不许有任何隐式基准**（2026-11-28 第七轮 P2 清理）。
+    //    原来是 `resolve(cwd ?? process.cwd(), trimmed)`：cwd 取不到时相对路径会被解析到
+    //    **插件进程目录**（D:\Desktop\插件\dsh-dispatch-agent-team），与队员会话目录
+    //    （D:\Desktop\临时）无关 —— 于是产出一个语义错误的绝对路径再拿去比对，
+    //    等于把「判不了」伪装成「没命中」。同理 findFrozenHit 原来对 target 无条件 resolve()。
+    //    现在：相对路径只在 cwd 已知时绝对化，否则原样保留、只走不依赖 cwd 的尾段比对。
+    // ⚠️ 只认**真的代码行**：注释里解释这段历史是允许的（那正是回归说明），
+    //    拿整段 toString() 去 grep 会把注释也扫进来 —— 本仓库踩过这个坑。
+    const writtenPathsCode = fg.writtenPaths.toString()
+      .split('\n')
+      .filter((line) => !/^\s*\/\//u.test(line))
+      .join('\n');
+    assert.ok(!/process\.cwd\(\)/u.test(writtenPathsCode),
+      'writtenPaths 的**代码**里不许再用 process.cwd() 兜底 —— 那是插件进程目录，不是会话目录');
+    assert.ok(!/cwd\s*\?\?\s*process\.cwd\(\)/u.test(writtenPathsCode),
+      '不许出现 cwd ?? process.cwd() 这种静默兜底');
+    // 行为断言（不是文本断言）：cwd 未知时相对路径**不许**被绝对化。
+    {
+      const rel = '.probe-tmp/verify7/locked.test.mjs';
+      const noCwd = fg.writtenPaths('edit', { file_path: rel }, undefined);
+      assert.deepEqual(noCwd, [rel], 'cwd 未知时相对路径必须原样保留（不许被解析到进程目录），实际：' + JSON.stringify(noCwd));
+      const emptyCwd = fg.writtenPaths('edit', { file_path: rel }, '');
+      assert.deepEqual(emptyCwd, [rel], 'cwd 是空串时同样不许绝对化，实际：' + JSON.stringify(emptyCwd));
+      // 绝对路径本来就不需要 cwd，必须照旧解析。
+      const absIn = path.resolve('.probe-tmp/verify7/locked.test.mjs');
+      assert.deepEqual(fg.writtenPaths('edit', { file_path: absIn }, undefined), [absIn], '绝对路径在 cwd 未知时也必须照旧解析');
+      // cwd 已知时照旧绝对化（不能因为这次改动把正常路径的判据弄松）。
+      const withCwd = fg.writtenPaths('edit', { file_path: rel }, process.cwd());
+      assert.deepEqual(withCwd, [path.resolve(process.cwd(), rel)], 'cwd 已知时必须仍然绝对化');
+    }
+    // ⑥ 命中判定的全矩阵：cwd 未知/错误都不能漏判，也不能误拦。
+    {
+      const frozenRel = ['.probe-tmp/verify7/locked.test.mjs'];
+      const absTarget = path.resolve('.probe-tmp/verify7/locked.test.mjs');
+      const mustHit = [
+        ['绝对目标 + 相对冻结项 + cwd 未知', [absTarget], frozenRel, undefined],
+        ['绝对目标 + 相对冻结项 + cwd 空串', [absTarget], frozenRel, ''],
+        ['相对目标 + 相对冻结项 + cwd 未知', ['.probe-tmp/verify7/locked.test.mjs'], frozenRel, undefined],
+        ['绝对目标 + 相对冻结项 + cwd 错到插件目录', [absTarget], frozenRel, path.dirname(process.cwd())],
+      ];
+      for (const [label, paths, frozen, cwd] of mustHit) {
+        assert.ok(fg.findFrozenHit(paths, frozen, cwd) !== undefined, label + ' 必须命中（漏判就是真机能改文件）');
+      }
+      const mustMiss = [
+        ['别处同名文件', [path.resolve('locked.test.mjs')], frozenRel, undefined],
+        ['同目录别的文件', [path.resolve('.probe-tmp/verify7/other.test.mjs')], frozenRel, undefined],
+        ['前缀相近的目录', [path.resolve('.probe-tmp/verify72/locked.test.mjs')], frozenRel, undefined],
+      ];
+      for (const [label, paths, frozen, cwd] of mustMiss) {
+        assert.equal(fg.findFrozenHit(paths, frozen, cwd), undefined, label + ' 不许被误拦');
+      }
+      // ⑦ 「判不了」不许伪装成「在目录下」（2026-11-28 第七轮，变异验证逼出来的用例）。
+      //    前面那些用例**区分不出**「相对目标有没有被隐式 resolve」：因为尾段比对会把
+      //    正确结论兜住，两次结果恰好一样。要区分，得让**隐式基准恰好落在冻结目录里面**：
+      //      冻结项 = process.cwd() 的**祖先目录**（绝对路径），目标 = 相对路径，cwd 未知。
+      //    这时：
+      //      正确行为 → 相对目标没有基准 ⇒ 判不了 ⇒ 不命中（尾段也对不上：冻结项是全绝对路径的尾段）
+      //      变异行为 → 无条件 resolve 到 process.cwd() ⇒ relative(祖先, 那里) 不以 .. 开头
+      //                 ⇒ **误判为「在这个目录下」⇒ 误拦**
+      //    这是一次「假阳性」，而假阳性会让队员什么都写不了 —— 比漏拦更容易被发现，也是更坏的一种。
+      {
+        const ancestor = path.dirname(process.cwd());
+        const relTarget = '.probe-tmp/verify7/locked.test.mjs';
+        assert.equal(fg.findFrozenHit([relTarget], [ancestor], undefined), undefined,
+          'cwd 未知时相对目标**不许**按进程目录隐式解析成「在 ' + ancestor + ' 之下」（那会把判不了变成误拦）');
+        // 负对照：同样的冻结项 + **绝对**目标落在它下面 ⇒ 必须命中（证明上面不是因为它压根不工作）。
+        const absUnder = path.join(ancestor, 'some-other-project', 'x.test.mjs');
+        assert.ok(fg.findFrozenHit([absUnder], [ancestor], undefined) !== undefined,
+          '绝对目标落在冻结目录下必须命中（否则上面的「未命中」是假绿）');
+      }
+    }
   });
 
   await check('冻结验收文件：任务板上真的能记下来，且守卫真的拦得住（P0-A 端到端）', async () => {
