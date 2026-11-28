@@ -3402,6 +3402,64 @@ function functionBodyOf(source, needle) {
       '新 disposer 要记账进 frozenGuardDisposers，否则下一次重装卸不掉');
   });
 
+  await check('真机 session-70779bb1 的三个 bug：child 作用域 / 冻结集兜底 / 英文重名泄漏', async () => {
+    // ── 这一条钉的是**真机验收抓出来的三个缺陷**，每一个当时都静默通过 ────────────
+    // ① spawn 的 reassign 段引用了写在 try 里的 child ⇒ 每次带 task_id 的 spawn 都报
+    //    `child is not defined`，冻结守卫的重装被 catch 吞掉（诊断里只有一行「重装失败」）。
+    // ② 冻结集认领只按 ownerId/ownerName，而 reassign 刚返回时任务板快照可能还没刷新 ⇒
+    //    冻结集为空、守卫不装。修法是加账本兜底（本插件自己的 acceptanceFilesOf）。
+    // ③ rc.3 的重名判重 code 是 DUPLICATE_AGENT_NAME，而翻译白名单只有 rc.2 那四个 ⇒
+    //    官方整句英文原文漏到模型面前（真机 seq=45）。
+    const toolsSrc = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① 变量必须声明在 spawn 的**最外层**（与 member 同级）。
+    const memberDecl = toolsSrc.indexOf('let member;');
+    const hostDecl = toolsSrc.indexOf('let hostCtx;');
+    const childDecl = toolsSrc.indexOf('let child;');
+    assert.ok(hostDecl > 0 && childDecl > 0, 'spawn 里必须声明 hostCtx 与 child');
+    assert.ok(hostDecl > memberDecl && childDecl > memberDecl,
+      'hostCtx/child 必须声明在 let member 之后、与它同级（写在内层 try 里 → reassign 段会 ReferenceError）');
+    assert.ok(childDecl < toolsSrc.indexOf('const taskId = typeof args.task_id'),
+      'child 的声明必须早于 reassign 段 —— 否则那一段取不到它');
+    // ② 账本兜底必须**行为上**生效，不能只靠静态正则（第一版就是踩了这个：变异成）
+    //    `false && acceptanceFilesOf(...)` 仍能匹配正则，闸门照样绿）。
+    //    场景：任务板上 ownerName 还没刷新（空），但本插件账本里已记了冻结项。
+    //    这正是 reassign 刚返回、快照滞后时的真实形状 —— 必须仍能认领。
+    assert.ok(/mineByLedger/u.test(runtimeSrc), 'memberFrozenPaths 必须有账本兜底（reassign 快照未刷新时靠它认领）');
+    // ③ rc.3 的重名 code 必须在翻译白名单里，且要有可执行中文。
+    assert.ok(/DUPLICATE_AGENT_NAME/u.test(toolsSrc), 'translateSpawnFailure 必须处理 DUPLICATE_AGENT_NAME');
+    const translateBody = functionBodyOf(toolsSrc, 'function translateSpawnFailure(');
+    assert.ok(translateBody !== '', '找不到 translateSpawnFailure 的定义');
+    assert.ok(/code !== 'DUPLICATE_AGENT_NAME'/u.test(translateBody),
+      'DUPLICATE_AGENT_NAME 必须进白名单（否则官方英文原文会漏给模型）');
+    assert.ok(/现在就能用的名字/u.test(translateBody), '重名翻译必须给出可执行的下一步（候选名或「省略 name」）');
+    // ② 行为验证：ownerName 为空的条目也必须靠账本被认领。
+    {
+      const guards = [];
+      const mkScope = () => ({
+        tools: { register: () => () => {}, restrict: () => () => {}, guard: (g) => { guards.push(g); return () => {}; } },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 100 },
+      });
+      // 关键：ownerName 是空串（reassign 刚返回、快照还没刷新），只有账本知道冻结项。
+      const task = { id: 'task-ledger-only', revision: 1, subject: 's', description: 'd', status: 'in_progress', blockedBy: [], writeScopes: ['.probe/x.mjs'], ready: true, writeScopeWarnings: [], acceptanceFiles: [] };
+      const agentTeams = { ctx: null, listTasks: () => [task], isEnabled: () => true, setEnabled: async () => {}, config: {} };
+      const scope = mkScope();
+      const agent = { id: 'child-x', session: { id: 'child-x', cwd: process.cwd() }, ctx: scope };
+      const subagents = { rootOf: (a) => a, namesOf: () => ({ self: 'builder-x' }), listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {} };
+      const hostCtx = { get: (n) => (n === 'subagents' ? subagents : n === 'agentTeams' ? agentTeams : undefined), on: () => () => {} };
+      hostCtx.root = hostCtx; agentTeams.ctx = hostCtx;
+      const runtime = await load('runtime.js');
+      runtime.recordAcceptanceFiles('task-ledger-only', ['locked.test.mjs']);
+      const res = runtime.reinstallFrozenGuard(hostCtx, agent);
+      assert.equal(res.installed, true, '账本里有冻结项、任务板 ownerName 为空时，守卫仍然必须装上：' + JSON.stringify(res));
+      const denied = guards.map((g) => g({ name: 'edit', arguments: { file_path: path.resolve('locked.test.mjs') } })).filter((x) => typeof x === 'string');
+      assert.ok(denied.length > 0, '账本兜底认领到的冻结项必须真的拦住写入');
+      runtime.recordAcceptanceFiles('task-ledger-only', []);
+    }
+    // 守卫装不上时必须**明说**，不许静默（真机那次就是因为静默，人以为装上了）。
+    assert.ok(/守卫\*\*没装上\*\*/u.test(toolsSrc), 'reassign 段在守卫没装上时必须给出明确诊断，不能只在成功时 push');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
@@ -4405,7 +4463,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:1922-1927）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:1954-1959）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
