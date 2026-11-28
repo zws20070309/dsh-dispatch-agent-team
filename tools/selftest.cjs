@@ -3495,6 +3495,75 @@ function functionBodyOf(source, needle) {
     assert.ok(/守卫\*\*没装上\*\*/u.test(toolsSrc), 'reassign 段在守卫没装上时必须给出明确诊断，不能只在成功时 push');
   });
 
+  await check('第三次真机复测：跨 turn 工具面丢失 + 冻结路径 cwd 错位（session-70779bb1 第三轮）', async () => {
+    // 这一条钉两个真机 P0：
+    // ① 队员第二个 turn 的请求里团队工具**退回**官方 3 个（9 → 3），report_result 变 unknown tool；
+    //    而 state.installed 还在 —— 账本说装了，作用域里没了。
+    // ② 守卫装上了（诊断有「已按这条任务重装」），但队员用绝对路径 edit 仍被放行：
+    //    lib/runtime.js 读的是 agent.session.cwd（不存在），官方在 agent.session.header.cwd。
+    const fg = await load('frozen-guard.js');
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① cwd 必须读 header.cwd，且**不许**再用 session.cwd。
+    assert.ok(/agent\?\.session\?\.header\?\.cwd/u.test(runtimeSrc),
+      'cwd 必须读 agent.session.header.cwd（官方 projection init 就是 header.cwd ?? null）');
+    assert.ok(!/const cwd = typeof agent\?\.session\?\.cwd === 'string'/u.test(runtimeSrc),
+      '不许再读 agent.session.cwd —— 那个字段不存在，恒 undefined');
+    // ② 冻结匹配必须能扛住 cwd 错位（尾段比对）。三种 cwd 都要拦住绝对路径写入。
+    const absTarget = path.resolve('.probe-tmp/verify3/locked.test.mjs');
+    const frozenRel = ['.probe-tmp/verify3/locked.test.mjs'];
+    for (const cwd of ['D:/Desktop/临时', undefined, 'D:/Desktop/插件/dsh-dispatch-agent-team']) {
+      const hit = fg.findFrozenHit([absTarget], frozenRel, cwd);
+      assert.ok(hit !== undefined, 'cwd=' + String(cwd) + ' 时必须仍能拦住绝对路径的冻结文件（真机就是这里漏的）');
+    }
+    // ③ 负对照：别处的同名文件、同目录的其它文件都不许被误拦。
+    for (const p of [path.resolve('locked.test.mjs'), path.resolve('.probe-tmp/verify3/other.test.mjs'), path.resolve('.probe-tmp/verify2/locked.test.mjs')]) {
+      assert.equal(fg.findFrozenHit([p], frozenRel, undefined), undefined, '误拦了不该拦的文件：' + p);
+    }
+    // ④ 跨 turn 重装：必须在 turn/start 里按真实可见性检查，且必须 force。
+    assert.ok(/missingTeamTools\(/u.test(runtimeSrc), '必须有「团队工具是否真的还在」的检查函数');
+    assert.ok(/if \(event\.type === 'turn\/start'\)[\s\S]{0,1200}?missingTeamTools\(/u.test(runtimeSrc),
+      'turn/start 分支里必须做一次真实可见性检查（真机第二轮就是这么丢的）');
+    assert.ok(/forceSyncMember\(target, liveAgent, \{ force: true \}\)/u.test(runtimeSrc),
+      '重装必须传 force —— 非 force 会因账本还在而直接返回 ok，什么都不做');
+    // ⑤ force 语义必须真能拆旧账（否则重装是空转）。行为验证：
+    {
+      const installed = [];
+      const mk = () => ({
+        tools: {
+          register: (d) => { installed.push(d.name); return () => { const i = installed.indexOf(d.name); if (i >= 0) installed.splice(i, 1); }; },
+          get: (n) => (installed.includes(n) ? { name: n } : undefined),
+          restrict: () => () => {},
+          guard: () => () => {},
+        },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 100 },
+      });
+      const task2 = { id: 'tg', revision: 1, subject: 's', description: 'd', status: 'in_progress', ownerName: 'builder-g', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [], acceptanceFiles: [] };
+      const sub2 = { rootOf: (a) => (a.id === 'child-g' ? root2 : a), namesOf: (a) => (a.id === 'child-g' ? { self: 'builder-g', parent: 'lead' } : { self: 'lead' }), listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {} };
+      const at2 = { ctx: null, listTasks: (c) => { if (!c || !c.id) throw new TypeError('no caller'); return [task2]; }, isEnabled: () => true, setEnabled: async () => {}, config: {} };
+      const root2 = { id: 'root-g', session: { id: 'root-g', header: { cwd: process.cwd() } }, ctx: mk() };
+      const child2 = { id: 'child-g', session: { id: 'child-g', header: { cwd: process.cwd(), origin: 'subagent' } }, ctx: mk() };
+      const hostCtx2 = { get: (n) => (n === 'subagents' ? sub2 : n === 'agentTeams' ? at2 : undefined), on: () => () => {} };
+      hostCtx2.root = hostCtx2; at2.ctx = hostCtx2;
+      const runtime = await load('runtime.js');
+      runtime.watchAgents(hostCtx2);
+      await runtime.enable(hostCtx2, root2, {});
+      runtime.forceSyncMember(hostCtx2, child2);
+      assert.ok(installed.includes('report_result'), '初次安装后必须有 report_result');
+      // 模拟跨 turn 丢失（宿主重建作用域）
+      for (const n of ['report_result', 'ask_lead', 'team_task_create', 'team_task_list', 'team_task_get', 'team_task_update']) {
+        const i = installed.indexOf(n); if (i >= 0) installed.splice(i, 1);
+      }
+      assert.ok(!installed.includes('report_result'), '模拟移除失败');
+      // 非 force：账本还在，直接返回 ok，什么都不做
+      runtime.forceSyncMember(hostCtx2, child2);
+      assert.ok(!installed.includes('report_result'), '非 force 不该重装（这是既定幂等语义）');
+      // force：必须真的装回来
+      runtime.forceSyncMember(hostCtx2, child2, { force: true });
+      assert.ok(installed.includes('report_result'), 'force 重装后必须恢复 report_result');
+      await runtime.disable(hostCtx2, {});
+    }
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
