@@ -3327,6 +3327,53 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(problems, [], '生成式输入下不变量被破坏：' + problems.slice(0, 4).join(' | '));
   });
 
+  await check('章节指针：指向 INTERFACES / README 的 §N 必须仍然存在（P2-J，剪枝的缺口）', () => {
+    // ── 为什么（VERIFICATION-PROPOSALS P2-J）──────────────────────────────────
+    // 行号指针有闸门（本轮之前就有，±8 行窗口），**章节指针没有** ——
+    // INTERFACES.md:1355-1356 自己写着「我最初犯的『见 §6』是章节指针，不在它覆盖内」，
+    // 而那一处已经悬空过了。文章说「Rules need cleaning up too」，
+    // 这就是剪枝缺口的具体形态：指针会被别人的编辑挪走，写完就忘。
+    //
+    // 按 observe 纪律，启用前先数过存量：41 处章节指针、**0 处悬空**，
+    // 所以现在开闸门不会误伤任何现有引用。
+    const readDoc = (name) => readFileSync(path.join(__dirname, '..', name), 'utf8');
+    // 章节标题：`## 2.1 xxx` / `## 3 xxx` / `## §6 xxx` 三种写法都收。
+    const sectionsOf = (text) => {
+      const set = new Set();
+      for (const match of text.matchAll(/^#{2,4}\s+(?:§\s*)?([0-9]+(?:\.[0-9]+)*)(?![0-9])/gmu)) set.add(match[1]);
+      return set;
+    };
+    const docs = {
+      'INTERFACES.md': sectionsOf(readDoc('INTERFACES.md')),
+      'README.md': sectionsOf(readDoc('README.md')),
+    };
+    assert.ok(docs['INTERFACES.md'].has('2.1'), 'INTERFACES 里应当有 §2.1（提示词预算）—— 解析器坏了？');
+    const dangling = [];
+    let seen = 0;
+    const walk = (dir) => {
+      for (const entry of readdirSync(path.join(__dirname, '..', dir), { withFileTypes: true })) {
+        if (entry.isDirectory()) { walk(path.join(dir, entry.name)); continue; }
+        if (!/\.(js|cjs|mjs)$/u.test(entry.name)) continue;
+        const file = path.join(dir, entry.name);
+        const source = readFileSync(path.join(__dirname, '..', file), 'utf8');
+        // 只认「本地文档 + 章节号」的写法；MAINTAINER-NOTES 不入库，跳过它（那是本机文件）。
+        for (const match of source.matchAll(/(INTERFACES|README)(?:\.md)?\s*(?:的)?\s*§\s*([0-9]+(?:\.[0-9]+)*)/gu)) {
+          seen += 1;
+          const doc = match[1] + '.md';
+          const set = docs[doc];
+          if (set === undefined) continue;
+          const ok = set.has(match[2]) || [...set].some((item) => item.startsWith(match[2] + '.'));
+          if (!ok) dangling.push(file + ' -> ' + doc + ' §' + match[2]);
+        }
+      }
+    };
+    walk('lib');
+    walk('tools');
+    // 解析器必须真的在看东西（0 命中 = 正则漂了，不是「没有指针」）。
+    assert.ok(seen >= 20, '只扫到 ' + seen + ' 处章节指针，正则或目录漂了？');
+    assert.deepEqual(dangling, [], '这些章节指针指向了不存在的章节：' + dangling.join(' | '));
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
