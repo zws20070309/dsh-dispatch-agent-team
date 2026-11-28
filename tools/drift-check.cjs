@@ -198,7 +198,28 @@ function skipCheck(reason) {
 function isSkip(value) {
   return typeof value === 'string' && value.startsWith(SKIP_PREFIX);
 }
+/** 每条断言的耗时（P2-I）：只记录、不参与判定。「哪条闸门慢」以前没有数据。 */
+const timings = [];
+/** 汇总时打印的最慢条数。 */
+const SLOWEST_REPORTED = 5;
+/**
+ * 记一条断言的耗时。
+ * @param name - 断言名（与 PASS/FAIL 行同一份文本，便于对照）。
+ * @param ms - 耗时毫秒。
+ */
+function recordTiming(name, ms) {
+  timings.push({ name, ms });
+}
+/** 打印最慢 N 条与总耗时。不改任何判定，只在结尾多几行可观测数据。 */
+function reportSlowest() {
+  if (timings.length === 0) return;
+  const total = timings.reduce((sum, item) => sum + item.ms, 0);
+  const top = [...timings].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_REPORTED);
+  console.log(`耗时：${timings.length} 条断言合计 ${Math.round(total)} ms；最慢 ${top.length} 条：`);
+  for (const item of top) console.log(`  ${item.ms.toFixed(1).padStart(8)} ms  ${item.name}`);
+}
 function check(name, fn) {
+  const startedAt = performance.now();
   try {
     const outcome = fn();
     if (isSkip(outcome)) {
@@ -212,6 +233,8 @@ function check(name, fn) {
     results.push({ name, ok: outcome === true, detail: outcome === true ? '' : String(outcome) });
   } catch (error) {
     results.push({ name, ok: false, detail: `检查本身抛错：${error && error.message ? error.message : String(error)}` });
+  } finally {
+    recordTiming(name, performance.now() - startedAt);
   }
 }
 
@@ -2887,6 +2910,7 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
   console.log('');
   const executed = results.length - skipped;
   console.log(`${executed - failed}/${executed} 通过。` + (skipped > 0 ? `（另有 ${skipped} 项因环境/对象缺席而 SKIP，未计入）` : ''));
+  reportSlowest();
 
   if (failed > 0) {
     console.log('');

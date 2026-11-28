@@ -28,7 +28,28 @@ const CLIENT = path.resolve(__dirname, '..', 'lib', 'client.js');
 let passed = 0;
 const failures = [];
 
+/** 每条断言的耗时（P2-I）：只记录、不参与判定。「哪条闸门慢」以前没有数据。 */
+const timings = [];
+/** 汇总时打印的最慢条数。 */
+const SLOWEST_REPORTED = 5;
+/**
+ * 记一条断言的耗时。
+ * @param name - 断言名（与 PASS/FAIL 行同一份文本，便于对照）。
+ * @param ms - 耗时毫秒。
+ */
+function recordTiming(name, ms) {
+  timings.push({ name, ms });
+}
+/** 打印最慢 N 条与总耗时。不改任何判定，只在结尾多几行可观测数据。 */
+function reportSlowest() {
+  if (timings.length === 0) return;
+  const total = timings.reduce((sum, item) => sum + item.ms, 0);
+  const top = [...timings].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_REPORTED);
+  console.log(`耗时：${timings.length} 条断言合计 ${Math.round(total)} ms；最慢 ${top.length} 条：`);
+  for (const item of top) console.log(`  ${item.ms.toFixed(1).padStart(8)} ms  ${item.name}`);
+}
 function check(name, fn) {
+  const startedAt = performance.now();
   try {
     const outcome = fn();
     if (outcome === true || outcome === undefined) {
@@ -44,6 +65,8 @@ function check(name, fn) {
     failures.push({ name, detail });
     console.log(`  FAIL  ${name}`);
     console.log(`        → 断言抛错：${detail}`);
+  } finally {
+    recordTiming(name, performance.now() - startedAt);
   }
 }
 
@@ -1660,6 +1683,7 @@ async function main() {
   // ── 收尾 ──────────────────────────────────────────────────────────────────
   console.log('');
   console.log(`${passed}/${passed + failures.length} 通过。`);
+  reportSlowest();
   if (failures.length > 0) {
     console.log('');
     console.log('失败项：');

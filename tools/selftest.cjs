@@ -35,7 +35,28 @@ const failures = [];
 /** 环境不满足而未执行的检查组数（junction 悬空等）。非 0 时退出码用 2，与「真实回归失败」的 1 区分开。 */
 let envSkipped = 0;
 
+/** 每条断言的耗时（P2-I）：只记录、不参与判定。「哪条闸门慢」以前没有数据。 */
+const timings = [];
+/** 汇总时打印的最慢条数。 */
+const SLOWEST_REPORTED = 5;
+/**
+ * 记一条断言的耗时。
+ * @param name - 断言名（与 PASS/FAIL 行同一份文本，便于对照）。
+ * @param ms - 耗时毫秒。
+ */
+function recordTiming(name, ms) {
+  timings.push({ name, ms });
+}
+/** 打印最慢 N 条与总耗时。不改任何判定，只在结尾多几行可观测数据。 */
+function reportSlowest() {
+  if (timings.length === 0) return;
+  const total = timings.reduce((sum, item) => sum + item.ms, 0);
+  const top = [...timings].sort((a, b) => b.ms - a.ms).slice(0, SLOWEST_REPORTED);
+  console.log(`耗时：${timings.length} 条断言合计 ${Math.round(total)} ms；最慢 ${top.length} 条：`);
+  for (const item of top) console.log(`  ${item.ms.toFixed(1).padStart(8)} ms  ${item.name}`);
+}
 async function check(name, fn) {
+  const startedAt = performance.now();
   try {
     const outcome = await fn();
     // 返回**非空字符串**也算失败（与 tools/drift-check.cjs 的报告器同一契约）。
@@ -48,6 +69,8 @@ async function check(name, fn) {
     failures.push({ name, message: error && error.message ? error.message : String(error) });
     console.log(`  FAIL  ${name}`);
     console.log(`        → ${error && error.message ? error.message : String(error)}`);
+  } finally {
+    recordTiming(name, performance.now() - startedAt);
   }
 }
 
@@ -3986,7 +4009,6 @@ function functionBodyOf(source, needle) {
       ['spawn_teammate', { role: 'researcher', description: 'd', prompt: 'p' }],
       ['send_message', { target: 'researcher-alpha', message: 'hi' }],
       ['list_agents', {}],
-      ['wait_agent', { timeout_ms: 10000 }],
       ['interrupt_agent', { target: 'researcher-alpha' }],
       ['wake_teammate', { target: 'researcher-alpha' }],
       ['broadcast_message', { message: 'all' }],
@@ -4011,6 +4033,49 @@ function functionBodyOf(source, needle) {
     // enable/disable_agent_team 出自**另一个** builder（controlToolDefinitions），
     // 之前漏掉了它们 —— 而它们同样会因返回值不合 schema 而报错（实测 disable 是 OK 的，
     // 但闸门必须覆盖全部工具，不能只覆盖"我恰好想到的"）。
+    // ── wait_agent 必须单独跑，且必须**立刻**返回（P2-I 实测出来的 10 秒）─────────
+    // 上面那张 cases 表里原来写的是 ['wait_agent', { timeout_ms: 10000 }]，配套的替身
+    // 里有一个 activity:'running' 的 researcher-alpha。而 timeout_ms 的下限就是 10000
+    // （lib/tools.js:1777 的 schema、:1857 的范围校验），于是这条闸门**真的干等了 10 秒**：
+    // 加了耗时统计之后实测，168 条断言合计 10517 ms，光它一条就占 10012 ms（95%）。
+    // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
+    //
+    // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
+    // 直接回 noProgress（lib/tools.js:1863-1868）。这样既不用改 timeout 下限，
+    // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
+    const noPeerSubagents = {
+      rootOf: subagents.rootOf,
+      namesOf: subagents.namesOf,
+      listDescendants: async () => [], // 没有其他在跑的队员
+      resolveName: subagents.resolveName,
+      sendMessage: async () => 'msg-1',
+      interrupt: () => {},
+      startActivation: async (s) => ({ childId: 'n1', name: s.name }),
+    };
+    const noPeerCtx = { get: (n) => (n === 'subagents' ? noPeerSubagents : undefined), on: () => () => {} };
+    const noPeerTeams = {
+      ctx: noPeerCtx,
+      listTasks: () => [task], getTask: () => task,
+      createTask: async () => task, updateTask: async () => ({ ...task, revision: 2 }),
+      isEnabled: () => true, setEnabled: async () => {}, config: {},
+      interrupt: () => ({ previousStatus: 'running' }),
+    };
+    const waitDefs = tools.teamToolDefinitions({ runtime: runtimeStub, agentTeams: noPeerTeams, config: {} });
+    const waitDef = new Map(waitDefs.map((d) => [d.name, d])).get('wait_agent');
+    assert.ok(waitDef !== undefined, 'wait_agent 必须存在');
+    {
+      const startedWait = Date.now();
+      const out = await waitDef.execute({ timeout_ms: 10000 }, { agent: lead, ctx: noPeerCtx, signal: new AbortController().signal, rootCallId: 'c1' });
+      const elapsed = Date.now() - startedWait;
+      const errs = validate(waitDef.output?.schema ?? waitDef.output, out);
+      if (errs.length > 0) problems.push('wait_agent(无同伴)：' + errs.join('；'));
+      assert.ok(out?.noProgress !== undefined && out.noProgress !== null,
+        '没有其他活跃队员时 wait_agent 必须回 noProgress（而不是干等到超时）：' + JSON.stringify(out));
+      // 时间上界：必须是瞬时分枝。给 2 秒余量（CI/慢机器），真等满 10 秒必然红。
+      assert.ok(elapsed < 2000,
+        '没有活跃同伴时 wait_agent 竟然等了 ' + elapsed + ' ms —— 说明它进了真实等待分支');
+    }
+
     const controlDefs = tools.controlToolDefinitions({ runtime: runtimeStub });
     for (const def of controlDefs) {
       if (typeof def?.execute !== 'function') continue;
@@ -5895,6 +5960,7 @@ function functionBodyOf(source, needle) {
   console.log('');
   console.log(`${passed}/${passed + failures.length} 通过。`);
   if (envSkipped > 0) console.log(`（另有 ${envSkipped} 组因环境不满足未执行）`);
+  reportSlowest();
   if (failures.length > 0) {
     console.log('');
     console.log('失败项：');
