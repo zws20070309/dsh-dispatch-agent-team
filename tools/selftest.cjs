@@ -3193,7 +3193,10 @@ function functionBodyOf(source, needle) {
 
     // ⑤ 接线：installMember 必须真的装这道守卫，且**排在 restrict 之后**（两者互不依赖但顺序固定）。
     const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
-    const installAt = runtimeSrc.indexOf('installFrozenGuard(scoped, agentTeams, agent, name, notes, disposers);');
+    // 匹配调用点（末尾会带 caller 参数，所以只锚到 name, notes, disposers 前缀）。
+    // ⚠️ 必须带换行+缩进锚定**调用点**：只写 `installFrozenGuard(` 会先命中函数**定义**本身（位置更靠前），
+    // 于是「排在 restrict 之后」这条会误判（2026-11-28 我自己踩到的）。
+    const installAt = runtimeSrc.indexOf('\n  installFrozenGuard(scoped, agentTeams, agent, name, notes, disposers');
     assert.ok(installAt > 0, 'runtime.js 的 installMember 里找不到 installFrozenGuard 的调用 —— 守卫没接线等于没写');
     const restrictAt = runtimeSrc.indexOf('const restricted = restrictTeammateTools(scoped, notes, disposers);');
     assert.ok(restrictAt > 0 && installAt > restrictAt, '冻结守卫必须排在 restrict 之后');
@@ -3455,6 +3458,38 @@ function functionBodyOf(source, needle) {
       const denied = guards.map((g) => g({ name: 'edit', arguments: { file_path: path.resolve('locked.test.mjs') } })).filter((x) => typeof x === 'string');
       assert.ok(denied.length > 0, '账本兜底认领到的冻结项必须真的拦住写入');
       runtime.recordAcceptanceFiles('task-ledger-only', []);
+    }
+    // ④ 必须把 caller 传给 listTasks（2026-11-28 第二次真机复测抓出来的第二个静默失效）。
+    // 官方签名是 listTasks(caller: Agent)，内部 rootOf(caller)（asar 内 dsh-agent-team/src/index.ts:147-149）。
+    // 不传 ⇒ TypeError ⇒ 被 memberFrozenPaths 的 catch 吞成「空冻结集」⇒ 守卫静默不装。
+    // ⚠️ 这里的替身**必须像官方一样在不传 caller 时抛错**，否则测不出这个问题：
+    //    第一版替身写成 `listTasks: () => [task]`，无论传不传都返回数组，闸门永远绿。
+    {
+      const guards = [];
+      const mkScope = () => ({
+        tools: { register: () => () => {}, restrict: () => () => {}, guard: (g) => { guards.push(g); return () => {}; } },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 100 },
+      });
+      const strictTask = { id: 'task-strict', revision: 1, subject: 's', description: 'd', status: 'in_progress', ownerName: 'builder-s', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [], acceptanceFiles: ['locked-s.test.mjs'] };
+      let calledWithCaller = null;
+      const agentTeams = {
+        ctx: null,
+        listTasks(caller) { calledWithCaller = caller; if (!caller || !caller.id) throw new TypeError("Cannot read properties of undefined (reading 'id')"); return [strictTask]; },
+        isEnabled: () => true, setEnabled: async () => {}, config: {},
+      };
+      const scope = mkScope();
+      const agent = { id: 'child-s', session: { id: 'child-s', cwd: process.cwd() }, ctx: scope };
+      const subagents = { rootOf: (a) => a, namesOf: () => ({ self: 'builder-s' }), listDescendants: async () => [], resolveName: async (_c, n) => n, sendMessage: async () => 'm', interrupt: () => {} };
+      const hostCtx = { get: (n) => (n === 'subagents' ? subagents : n === 'agentTeams' ? agentTeams : undefined), on: () => () => {} };
+      hostCtx.root = hostCtx; agentTeams.ctx = hostCtx;
+      const runtime = await load('runtime.js');
+      const res = runtime.reinstallFrozenGuard(hostCtx, agent);
+      assert.ok(calledWithCaller !== null, 'listTasks 根本没被调用');
+      assert.ok(calledWithCaller && typeof calledWithCaller.id === 'string',
+        'listTasks 必须收到带 id 的 caller —— 收到的是 ' + JSON.stringify(calledWithCaller));
+      assert.equal(res.installed, true, '按官方签名传 caller 后守卫必须装上：' + JSON.stringify(res));
+      const denied = guards.map((g) => g({ name: 'edit', arguments: { file_path: path.resolve('locked-s.test.mjs') } })).filter((x) => typeof x === 'string');
+      assert.ok(denied.length > 0, '装上之后必须真的拦住冻结文件');
     }
     // 守卫装不上时必须**明说**，不许静默（真机那次就是因为静默，人以为装上了）。
     assert.ok(/守卫\*\*没装上\*\*/u.test(toolsSrc), 'reassign 段在守卫没装上时必须给出明确诊断，不能只在成功时 push');
