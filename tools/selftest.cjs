@@ -339,6 +339,24 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('dispose 同步入账：队员结束那一刻名字就进判重池（2026-11-29 第六轮 G1/G5/G9 残留撞名归零）', () => {
+    // 第六轮实测：第五轮的拒绝入账把撞名从 9/9 降到 3/9（残留组"偶发一次失败后自愈"）。
+    // 残留根因：账本只在「官方拒绝之后」才记住名字——第一次 spawn 仍要吃一次 DUPLICATE_AGENT_NAME。
+    // 而插件自己知道 dispose 的同步时点：disposeInstalled 拿着 entry.name 清 spawnRoutes 那一刻，
+    // 就是"此名从此不可用"的官方语义生效时刻（队员名历史累计、永不复用）。
+    // 修复 = disposeInstalled 里同步 noteRejectedSpawnName(entry.name)。这里钉住它必须在，
+    // 且在 spawnRoutes 清理的同一段（dispose 路径上没有别的同步点）。
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const fnAt = runtimeSrc.indexOf('function disposeInstalled');
+    assert.ok(fnAt >= 0, 'runtime.js 必须有 disposeInstalled');
+    const body = runtimeSrc.slice(fnAt, runtimeSrc.indexOf('\n}', fnAt + 500));
+    // 判据必须是「未注释的调用」：/\s*noteRejectedSpawnName\(entry\.name\);/ 且该行行首不是注释符。
+    // （第一版用 body.includes()，把注释掉的调用也算命中——变异测试当场抓出这个空转闸门。）
+    assert.ok(/^\s*noteRejectedSpawnName\(entry\.name\);/mu.test(body), 'disposeInstalled 必须把 entry.name 同步入账（等官方拒绝才记住=第一次 spawn 必撞，第六轮 3/9 组就是这条路径）');
+    assert.ok(body.includes("spawnRoutes.delete(entry.name)"), 'dispose 路径定位漂了（没找到路由清理段）');
+    return true;
+  });
+
   await check('历史名第三读法：必须读 Lead 日志的 subagent/catalog 事件（2026-11-29 第二轮 10/10 历史撞名的修复）', () => {
     // 真机第二轮实测：跨宿主重启后不传 name 连续 10 次撞死在上一轮用过的 "builder" 上。
     // 根因：rc.3 上 "team/member" 事件不存在（本会话日志实测 0 条）、投影缓存是 rc.2 的
