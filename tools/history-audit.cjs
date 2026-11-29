@@ -11,6 +11,7 @@
  *   node tools/history-audit.cjs                       # 默认查 team-off
  *   node tools/history-audit.cjs team-off team         # 查多个命令名
  *   node tools/history-audit.cjs --all                 # 列出所有 command/run 的命令名与次数
+ *   node tools/history-audit.cjs --verified [N]        # git 提交戳审计：列出 Verified: none 与无戳的提交（N=只看最近 N 条，默认 40）
  *   DSH_HOME=D:\somewhere node tools/history-audit.cjs # 换 DSH 主目录
  *
  * 只读：不写任何文件，不改会话日志，不碰配置。
@@ -88,7 +89,56 @@ function newestHostMtime(pluginRoot) {
   return newest;
 }
 
+/** P1-G 验证戳审计（observe 模式）：列出 Verified: none 与无戳的提交。只读，不写任何东西。 */
+function auditVerifiedStamps(limit) {
+  const { execFileSync } = require('node:child_process');
+  let log;
+  try {
+    log = execFileSync('git', ['log', '-n', String(limit), '--format=%H%x09%h%x09%s%x09%b%x0b'], {
+      cwd: path.resolve(__dirname, '..'),
+      maxBuffer: 16 * 1024 * 1024,
+    }).toString('utf8');
+  } catch (error) {
+    console.log('git log 失败（这个工具必须在插件仓库目录里跑）:', String(error.message ?? error).split('\n')[0]);
+    process.exit(2);
+  }
+  let stamped = 0, none = 0, unstamped = 0;
+  const rows = [];
+  for (const entry of log.split('\u000b')) {
+    const trimmed = entry.replace(/\n+$/, '');
+    if (trimmed.trim() === '') continue;
+    const [hash, short, subject, ...bodyParts] = trimmed.split('\t');
+    const body = bodyParts.join('\t');
+    const match = body.match(/^Verified:\s*(.+)$/m);
+    if (match) {
+      if (/^none\b/i.test(match[1].trim())) { none += 1; rows.push({ short, subject, state: 'none', detail: match[1].trim() }); }
+      else stamped += 1;
+    } else {
+      unstamped += 1;
+      rows.push({ short, subject, state: 'missing', detail: '(提交信息里没有 Verified: 行)' });
+    }
+  }
+  console.log(`最近 ${limit} 条提交的验证戳审计（observe：只报告，不拦截）`);
+  console.log(`  有戳且非 none: ${stamped} 条 / Verified: none: ${none} 条 / 无戳: ${unstamped} 条`);
+  if (rows.length === 0) {
+    console.log('  全部提交都带了有效的 Verified: 戳。');
+    return;
+  }
+  console.log(`\n需要补戳或说明的 ${rows.length} 条:`);
+  for (const row of rows) {
+    console.log(`  ${row.state === 'none' ? 'NONE   ' : 'MISSING'} ${row.short}  ${row.subject}`);
+    console.log(`           ${row.detail}`);
+  }
+}
+
 function main() {
+  // --verified 不依赖会话日志与 zstd，放在最前面分流
+  const earlyArgv = process.argv.slice(2);
+  if (earlyArgv.includes('--verified')) {
+    const nArg = earlyArgv.filter((a) => /^\d+$/.test(a))[0];
+    auditVerifiedStamps(Number(nArg ?? '40'));
+    return;
+  }
   if (typeof zlib.zstdDecompressSync !== 'function') {
     console.log('本机 node 不支持 zstd（需要 Node ≥ 22.15）。用 DSH 自带的那份跑（<安装目录> 换成你的 DeepSeek Harness 安装位置）：');
     console.log('  "<安装目录>\\resources\\bin\\node.exe" tools\\history-audit.cjs');

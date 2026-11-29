@@ -105,3 +105,26 @@ node tools/ops-mount-check.mjs    # dsh-ops 四组件挂载（不用重启）
 > 除 `client-smoke-test` 外，其余都要先有安装期那个依赖 junction
 > （跑过 `repair.cjs --apply`），否则报 `ERR_MODULE_NOT_FOUND` ——
 > 那是"还没装好"，不是插件坏了。
+
+## 六、提交戳格式（每条提交都要回答"这条改动是怎么验证的"）
+
+每条提交信息末尾带**一行** `Verified:` trailer，机器可解析：
+
+```text
+Verified: selftest=181/181 integration=242/242 drift=106/106 smoke=79/79
+```
+
+没跑验证的提交**不许留空**——写 `Verified: none (原因)`，例如：
+
+```text
+Verified: none (docs-only: 改 VERIFY.md 与 README，未触碰 lib/ 与 tools/)
+```
+
+查询哪些提交没验证过（或没带戳）：
+
+```bash
+node tools/history-audit.cjs --verified       # 列出 Verified: none 与无戳的提交
+node tools/history-audit.cjs --verified 20    # 只看最近 20 条
+```
+
+这是 observe 模式：查询只报告，不拦截。来源：VERIFICATION-PROPOSALS-2026-11-28.md P1-G。

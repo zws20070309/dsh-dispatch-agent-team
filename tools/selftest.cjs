@@ -3457,6 +3457,28 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(dangling, [], '这些章节指针指向了不存在的章节：' + dangling.join(' | '));
   });
 
+  await check('验证戳：格式说明与查询入口必须存在，且三态可识别（P1-G，observe 模式）', () => {
+    // 博客《How the Claude Code team thinks about verification》原话 "we stamp each commit with
+    // how it was verified. The stamp even includes 'none'"——本插件的散文习惯（提交 body 写测试
+    // 计数）在 P1-G 提案里被定成固定 schema。这里钉住两件事：
+    // ① VERIFY.md 有「提交戳格式」节与 none 的写法说明（没有说明 = 习惯无法传承）；
+    // ② history-audit.cjs 有 --verified 入口，且能识别三态：有戳 / none / 无戳。
+    const verify = readFileSync(path.join(__dirname, '..', 'VERIFY.md'), 'utf8');
+    assert.ok(/## 六、提交戳格式/.test(verify), 'VERIFY.md 缺「提交戳格式」节');
+    assert.ok(/Verified:\s*none/i.test(verify), 'VERIFY.md 必须写明 Verified: none 的用法（none 是一等事实，不是缺失）');
+    assert.ok(/--verified/.test(verify), 'VERIFY.md 必须写明查询入口 --verified');
+    const audit = readFileSync(path.join(__dirname, '..', 'tools', 'history-audit.cjs'), 'utf8');
+    assert.ok(/--verified/.test(audit), 'history-audit.cjs 缺 --verified 入口');
+    assert.ok(/auditVerifiedStamps/.test(audit), 'history-audit.cjs 缺验证戳审计实现');
+    // 三态识别：none 判定必须是「有戳行且首词为 none」；无戳是「没有戳行」——两者不许混
+    assert.ok(/state === 'none'/.test(audit) && /state === 'missing'|unstamped \+= 1/.test(audit),
+      '验证戳审计必须分开统计 none 与 missing（把没验过的当没写戳，等于 none 白做）');
+    // 只读纪律：这个模式分支不许写盘（它跑在会话日志解码之前）
+    const branch = audit.slice(audit.indexOf("earlyArgv.includes('--verified')"), audit.indexOf('function main() {', audit.indexOf("earlyArgv.includes('--verified')")) > 0 ? audit.indexOf('if (typeof zlib.zstdDecompressSync') : undefined);
+    assert.ok(!/["']w["']|writeFile/i.test(branch), '--verified 分支必须只读（发现写文件调用）');
+    return true;
+  });
+
   await check('冻结守卫的**时序**：reassign 之后必须重装，否则 spawn 时它永远装不上（P0-A 修复）', () => {
     // ── 这条闸门钉的是一个**我在真机验收前自己查出来的口子** ──────────────────
     // spawn_teammate 的真实顺序是：建队员 -> forceSyncMember（装工具面）-> reassign 绑任务。
