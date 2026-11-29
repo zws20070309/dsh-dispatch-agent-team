@@ -1922,7 +1922,7 @@ function functionBodyOf(source, needle) {
     assert.equal(roster.broadcastTargetingHint('其他人忽略这条', names), '', '没点名就不提醒');
   });
 
-  await check('waitForInbox 的「已有待处理输入」分支不许 TDZ 崩溃（第七轮真机 seq 1305）', async () => {
+  await check('waitForInbox 的「已有待处理输入」分支不许 TDZ 崩溃（第七轮 timer + 第三轮 onAbort 两次真机）', async () => {
     // ── 真机事故（2026-11-15 第七轮 session-987dedcf turn 7 seq 1304/1305）─────────
     // Lead 调 wait_agent(timeout_ms=180000) 等一个正在跑的队员，工具直接崩：
     //   Error: Cannot access 'timer' before initialization
@@ -1970,6 +1970,15 @@ function functionBodyOf(source, needle) {
     assert.ok(withPending.ok, '「已有待处理输入」分支崩了：' + withPending.message
       + '（真机就是 wait_agent 直接失败，调度主循环断在这里）');
     assert.equal(withPending.value.timedOut, false, '有待处理输入时必须立刻返回 timedOut:false（不是超时）');
+    // ①b 真机第三轮（session-e1988689）崩的那一支：pending + **带 signal** →
+    // cleanup 会走 removeEventListener('abort', onAbort)——onAbort 若声明在后面就是 TDZ。
+    // 2026-11-15 那次修复把 timer 等三个 let 提前了，但 onAbort（const，在 finish 分支之后）
+    // 漏网：signal 非 undefined 时 cleanup 读它必崩。间歇性的原因：只有 Lead 自己 inbox
+    // 恰好非空时才走这条分支。
+    const withPendingAndSignal = await run({ inbox: { nextStep: [{ text: 'hi' }] } }, 10, new AbortController().signal);
+    assert.ok(withPendingAndSignal.ok, '「待处理输入 + 带 signal」分支崩了：' + withPendingAndSignal.message
+      + '（真机二/三轮 wait_agent 间歇性 "Cannot access \'onAbort\' before initialization" 就是这条）');
+    assert.equal(withPendingAndSignal.value.timedOut, false);
     // ② 没有待处理输入 → 正常超时。
     const noPending = await run({ inbox: { nextStep: [] } }, 20, undefined);
     assert.ok(noPending.ok, '普通超时分支崩了：' + noPending.message);
