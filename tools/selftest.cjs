@@ -2846,6 +2846,49 @@ function functionBodyOf(source, needle) {
     assert.equal(blockedOnly.gaps[0].kind, 'noEvidence', 'blocked 报告不算完成证据');
   });
 
+  await check('reconcileTasks：unresolvedOpen——带未决项的报告绑着 completed 任务（P2-K 第一步，审查段丢失对账）', () => {
+    const tasks = [
+      { id: 't1', status: 'completed', ownerName: 'a', revision: 7 },  // 报告带 unresolved → 必须报
+      { id: 't2', status: 'completed', ownerName: 'b', revision: 2 },  // 报告干净 → 不报
+      { id: 't3', status: 'in_progress', ownerName: 'c', revision: 3 }, // 带未决但没完成 → 由 openClaim 管辖，这里不重复报
+      { id: 't4', status: 'completed', ownerName: 'd', revision: 1 },  // 无报告 → noEvidence 管辖（unresolvedOpen 只看有绑定报告的）
+    ];
+    const reports = [
+      { at: '2026-11-29T01:00:00Z', name: 'a', taskId: 't1', status: 'completed', delivered: true, summary: '完', unresolved: ['边界没测'] },
+      { at: '2026-11-29T02:00:00Z', name: 'b', taskId: 't2', status: 'completed', delivered: true, summary: '完', unresolved: [] },
+      { at: '2026-11-29T03:00:00Z', name: 'c', taskId: 't3', status: 'completed', delivered: true, summary: '完', unresolved: ['a', 'b'] },
+    ];
+    const gaps = graph.reconcileTasks(tasks, reports).gaps;
+    const byTask = new Map(gaps.map((gap) => [gap.taskId, gap]));
+    const g1 = byTask.get('t1');
+    assert.ok(g1 !== undefined && g1.kind === 'unresolvedOpen', 'completed + 报告带未决项 → 必须记 unresolvedOpen');
+    assert.equal(g1.unresolvedCount, 1, 'unresolvedCount 透传（客户端句子要显示条数）');
+    assert.equal(g1.name, 'a', 'name 透传');
+    assert.equal(byTask.get('t2'), undefined, '报告干净的不报');
+    assert.equal(byTask.get('t3')?.kind, 'openClaim', '未完成任务欠的是收尾动作，不是审查丢失');
+    assert.equal(byTask.get('t4')?.kind, 'noEvidence', '无报告的完成归 noEvidence 管辖');
+    // 多份报告都带 unresolved：取最大的那条计数（最严重），且只记一条 gap 不堆叠
+    const stacked = graph.reconcileTasks(
+      [{ id: 't1', status: 'completed', ownerName: 'a', revision: 7 }],
+      [
+        { at: 'x1', name: 'a', taskId: 't1', status: 'completed', delivered: true, summary: '', unresolved: ['1', '2'] },
+        { at: 'x2', name: 'b', taskId: 't1', status: 'completed', delivered: true, summary: '', unresolved: ['1', '2', '3'] },
+      ],
+    );
+    const g = stacked.gaps.filter((gap) => gap.kind === 'unresolvedOpen');
+    assert.equal(g.length, 1, '同任务多份带未决报告只记一条（gap 是任务维度的）');
+    assert.equal(g[0].unresolvedCount, 3, 'unresolvedCount 取最严重的（最大值）');
+    // 字典键与渲染分支必须同时存在（服务端记了账、客户端不认 = 白记）
+    const csrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+    assert.ok(csrc.includes("gap?.kind === 'unresolvedOpen'"), 'client.js 没有 unresolvedOpen 渲染分支');
+    for (const dict of ['wsReconUnresolvedOpen']) {
+      const re = new RegExp('^[\\s\\S]*' + dict + ':', 'm');
+      const zh = new RegExp("wsReconUnresolvedOpen: '", 'm');
+      assert.ok(zh.test(csrc), 'client.js 缺 wsReconUnresolvedOpen 中文键');
+    }
+    return true;
+  });
+
   await check('两账对账进画布：collectGraph 挂 taskRecon（evidence + gaps + checkedAt）', () => {
     const gsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'graph.js'), 'utf8');
     assert.ok(gsrc.includes('graph.taskRecon = {'), 'collectGraph 没把对账结果挂上画布（看板拿不到欠账清单）');
