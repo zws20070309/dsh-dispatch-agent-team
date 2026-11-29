@@ -290,6 +290,30 @@ function functionBodyOf(source, needle) {
     assert.throws(() => roster.nextTeammateName('scout', taken), /用尽/u);
   });
 
+  await check('spawn 判重三源：provisioning 窗口的队员必须被算作占用（2026-11-29 真机 session-e1988689 的 P1）', () => {
+    // 真机现场：builder 刚 spawn 还在 provisioning（官方 roster 行与投影都未落地），
+    // nextTeammateName 把 builder 当空闲返回 → 带着它去调官方 → DUPLICATE_AGENT_NAME；
+    // 报错的建议又用同一份不完整的 taken 算出 "builder" —— 自相矛盾
+    // （"builder 被占用。现在就能用的名字：\"builder\""）。修复两层：
+    // ① tools.js 的 taken 并入 runtime.installedMemberNames()（同步、零延迟，恰好盖窗口）；
+    // ② translateSpawnFailure / spawnNameError 的建议计算前并入 attempt —— 即使三源全缺数据，
+    //    建议也永不含刚被拒的名字。这里钉两层都必须存在。
+    const toolsSrc = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① runtime 必须导出同步名单口，且 tools.js 的 taken 组装处必须并入它
+    assert.ok(/export function installedMemberNames\(\)/u.test(runtimeSrc), 'runtime.js 必须导出 installedMemberNames');
+    assert.ok(/runtime\?\.installedMemberNames/u.test(toolsSrc), 'tools.js 的 taken 必须并入 installedMemberNames（provisioning 窗口唯一同步来源）');
+    // ② 建议计算必须并入 attempt：两处 nextTeammateName(role, takenWithAttempt)
+    assert.ok((toolsSrc.match(/takenWithAttempt/gu) || []).length >= 6,
+      'translateSpawnFailure 的两个报错分支必须各自构造 takenWithAttempt（并入 attempt 后再算建议）');
+    // ③ spawnNameError 的候选池必须并入被拒名
+    assert.ok(/takenSet\.add\(name\.trim\(\)\)/u.test(toolsSrc), 'spawnNameError 必须把被拒名并进候选池（候选不许含刚被拒的名字）');
+    // 行为级：被拒名并入后建议必须跳开它
+    assert.equal(roster.nextTeammateName('builder', new Set(['lead', 'builder-x', 'builder'])), 'builder-2',
+      'attempt 在 taken 里时建议必须是下一个空闲名');
+    return true;
+  });
+
   await check('defaultConfig / sanitizeConfig：坏输入永不抛错并给出诊断', () => {
     // 空配置的**完整形状**（cache.keepalive.routes 是 2026-09-30 加上的保活覆盖表）。
     const EMPTY_CONFIG = { version: 1, roles: {}, cache: { keepalive: { routes: {} } } };
@@ -5031,7 +5055,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:1991-1996）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2010-2015）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,

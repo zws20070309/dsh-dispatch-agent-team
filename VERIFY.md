@@ -91,6 +91,13 @@ node tools/session-probe.cjs --calls --session <会话子串>   # 它的工具�
 node tools/cache-prefix-audit.cjs --all --tail 200           # 缓存命中与断点（按会话滚动）
 ```
 
+查插件运行状态（diagnostics 红通道里有没有告警）：
+
+```bash
+# 状态文件在配置文件同目录（~/.dsh，跟 DSH_HOME 走）；diagnostics 数组非空 = 有故障信号
+type "%DSH_HOME%\dispatch-agent-team-status.json" 2>nul || type "%USERPROFILE%\.dsh\dispatch-agent-team-status.json"
+```
+
 ## 五、只读体检（不需要人工会话，随时可跑）
 
 ```bash
