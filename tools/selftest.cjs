@@ -3478,6 +3478,27 @@ function functionBodyOf(source, needle) {
     assert.ok(!/["']w["']|writeFile/i.test(branch), '--verified 分支必须只读（发现写文件调用）');
     return true;
   });
+  await check('命中率阈值告警：常量、检查点与诊断通道接线必须存在（LOW_HIT_RATIO，caching 博客 SEVs 落地）', () => {
+    const cacheSrc = readFileSync(path.join(__dirname, '..', 'lib', 'cache.js'), 'utf8');
+    assert.ok(/export const LOW_HIT_RATIO_THRESHOLD = 0\.5/.test(cacheSrc), 'cache.js 缺 LOW_HIT_RATIO_THRESHOLD 常量');
+    assert.ok(/export const LOW_HIT_RATIO_MIN_REQUESTS/.test(cacheSrc), 'cache.js 缺样本量下限常量');
+    assert.ok(/function checkLowHitRatio\(\)/.test(cacheSrc), 'cache.js 缺 checkLowHitRatio 实现');
+    // 去重：每条线路只告一次（Set 集合判定必须在实现里）
+    assert.ok(/lowRatioAlerted\.has\(/.test(cacheSrc) && /lowRatioAlerted\.add\(/.test(cacheSrc),
+      '命中率告警必须按线路去重（没有 Set 判定 = 每条请求都刷一条诊断）');
+    // 样本量闸门必须在 ratio 判定之前（否则冷启动期误报）
+    const fnAt = cacheSrc.indexOf('function checkLowHitRatio()');
+    const fnBody = cacheSrc.slice(fnAt, cacheSrc.indexOf('\n  }', fnAt));
+    const minReqAt = fnBody.indexOf('LOW_HIT_RATIO_MIN_REQUESTS');
+    const ratioAt = fnBody.indexOf('hitRatio(state.stats)');
+    assert.ok(minReqAt >= 0 && ratioAt > minReqAt, 'checkLowHitRatio 里样本量判定必须先于命中率判定');
+    // runtime 接线：alert 必须走 recordDiagnostic（故障通道），不许走 recordNote
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    assert.ok(/alert: \(message\) => recordDiagnostic\(/.test(runtimeSrc),
+      'runtime.js 必须把 alert 接到 recordDiagnostic（走 note 会被当成"备注"忽略，违反双通道纪律）');
+    return true;
+  });
+
 
   await check('冻结守卫的**时序**：reassign 之后必须重装，否则 spawn 时它永远装不上（P0-A 修复）', () => {
     // ── 这条闸门钉的是一个**我在真机验收前自己查出来的口子** ──────────────────

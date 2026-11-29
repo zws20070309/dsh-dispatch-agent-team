@@ -2666,6 +2666,47 @@ async function main() {
     ka2.detach('test-done');
   })();
 
+  // F) 命中率阈值告警（LOW_HIT_RATIO_THRESHOLD，博客 caching "declare SEVs" 的落地）：
+  //    样本量不足不告；低命中率告一次且只告一次（去重）；走 alert 回调（诊断通道）。
+  await (async () => {
+    timers.length = 0;
+    const alerts = [];
+    const ka3 = cache.createKeepalive({
+      log: () => {}, note: () => {},
+      alert: (message) => alerts.push(message),
+      llmOf: () => llmStub,
+      waitersOf: () => 0,
+      overridesOf: () => ({ 'our-free-model/space-bunny-free': { mode: 'on' } }),
+      leadMarker: playbook.LEAD_MARKER,
+      teammateMarker: playbook.TEAMMATE_MARKER,
+      now: () => clock,
+      setTimeoutFn: (callback, delay) => { const handle = { callback, delay, unref() {} }; timers.push(handle); return handle; },
+      clearTimeoutFn: (handle) => { const at = timers.indexOf(handle); if (at >= 0) timers.splice(at, 1); },
+      random: () => 0.5,
+    });
+    ka3.attach({ agentId: leadAgent.id, provider: 'our-free-model', model: 'space-bunny-free' });
+    // 样本量不足阶段：低命中但不告警
+    llmUsage = { inputTokens: 500, cacheReadTokens: 0, outputTokens: 1 };
+    for (let round = 0; round < cache.LOW_HIT_RATIO_MIN_REQUESTS - 1; round += 1) {
+      for await (const _chunk of ka3.handleStream(leadOptions(), () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    }
+    check('命中率告警：样本量不足（<20 次）不告警', () => (alerts.length === 0 ? true : `提前告警了 ${alerts.length} 条`));
+    // 第 20 次（低命中）→ 应触发第一条告警
+    for await (const _chunk of ka3.handleStream(leadOptions(), () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    check('命中率告警：达到样本量且命中率 0% → 恰好告警一次，走 alert 通道', () => {
+      if (alerts.length !== 1) return `alerts=${alerts.length}（期望 1）`;
+      if (!alerts[0].includes('命中率过低')) return `alert 文案不对：${alerts[0].slice(0, 80)}`;
+      if (!alerts[0].includes('cache-prefix-audit')) return '告警必须给出可执行的排查命令';
+      return true;
+    });
+    // 继续低命中 → 去重，不再告
+    for (let round = 0; round < 5; round += 1) {
+      for await (const _chunk of ka3.handleStream(leadOptions(), () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    }
+    check('命中率告警：同一线路只告一次（去重）', () => (alerts.length === 1 ? true : `去重失效，alerts=${alerts.length}`));
+    ka3.detach('test-done');
+  })();
+
   offObserver();
   ka.detach('test-done');
 
