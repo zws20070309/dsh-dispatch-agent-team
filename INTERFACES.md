@@ -326,6 +326,8 @@ export function inject(agent, text, attachments?); // 把 text（+ 可选的宿�
                                            //    附件块放在正文**之前**，与官方 /plan 注入同形（§5.2）
 export function pinSpawnRoute(name, route);// 给某个队员钉路由；**只**由 spawn 的显式参数产生（§0.1 第 41 条）
 export function installedMemberNames();    // -> string[]；本进程 installed 账本里的队员名（同步、零延迟）。spawn 判重第三来源：provisioning 窗口期 listMembers/投影都查不到刚建的队员（2026-11-29 真机 session-e1988689 的 P1），installed 恰好盖住这个窗口；队员 dispose 时删行，历史累计口径仍由 listMembers/historical 负责
+export function noteRejectedSpawnName(name); // 官方 spawnTeammate 拒绝某名字时入账（只增不减；官方语义=队员名永不复用）
+export function rejectedSpawnNames();      // -> string[]；官方拒绝名账本。spawn 判重第四来源：dispose 后 catalog 异步落盘延迟窗口内，三源都缺刚 dispose 的名字而官方 reserveName 用内存态判得准（2026-11-29 第五轮真机 9/9 复现的 dispose 后瞬时撞名）
 export function watchAgents(ctx);          // 幂等订阅 agent/created、agent/disposed、session/event（截断记账的入口）
 export function reconcileAgents(ctx);      // 给所有活体 agent 补齐安装：冷恢复 + 补装的统一入口
 export function forceSyncMember(ctx, agent); // 给**刚派出去**的队员立刻装工具面（rc.3 的 agent/created 早于 resident 登记，靠事件装不上）；

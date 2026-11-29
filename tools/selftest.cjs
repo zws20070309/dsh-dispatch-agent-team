@@ -314,6 +314,31 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('spawn 判重第四来源：官方拒绝名必须入账并参与自动命名（2026-11-29 第五轮真机 dispose 后瞬时撞名 9/9）', () => {
+    // 第五轮真机：dispose 后立刻不传 name 派单，9/9 组每次都先撞死在刚 dispose 的名字上（3-7 次重试穿透）。
+    // 根因：catalog 事件宿主异步落盘，dispose 后立刻 spawn 时三源（catalog/installed/listMembers）都缺
+    // 刚 dispose 的名字；官方 reserveName 用内存态目录判得准——官方的拒绝就是最权威的占用事实。
+    // 修复：translateSpawnFailure 处把被官方拒绝的名字入账（noteRejectedSpawnName），
+    // resolveSpawn 的 taken 并入 rejectedSpawnNames()。只记名字类错误码；记账失败不改变报错路径。
+    const toolsSrc = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① runtime 必须导出账本两口
+    assert.ok(/export function noteRejectedSpawnName\(name\)/u.test(runtimeSrc), 'runtime.js 必须导出 noteRejectedSpawnName');
+    assert.ok(/export function rejectedSpawnNames\(\)/u.test(runtimeSrc), 'runtime.js 必须导出 rejectedSpawnNames');
+    // ② tools.js 的 taken 组装必须并入第四来源
+    assert.ok(/runtime\?\.rejectedSpawnNames/u.test(toolsSrc), 'tools.js 的 taken 必须并入 rejectedSpawnNames（catalog 落盘延迟窗口的最后判重来源）');
+    // ③ 官方拒绝处必须入账，且只记名字类错误码
+    assert.ok(/noteRejectedSpawnName\?\.\(name\)/u.test(toolsSrc), 'spawn 失败路径必须把被拒名入账');
+    assert.ok(/DUPLICATE_AGENT_NAME.*TEAM_MEMBER_NAME_TAKEN|TEAM_MEMBER_NAME_TAKEN.*DUPLICATE_AGENT_NAME/su.test(toolsSrc.slice(toolsSrc.indexOf('noteRejectedSpawnName') - 200, toolsSrc.indexOf('noteRejectedSpawnName') + 400)),
+      '入账必须限定在名字类错误码（其它失败与名字无关，记了会污染判重）');
+    // 行为级：真实场景模拟——builder..builder-19 全部历史上用过（账本完整时 taken 含它们），
+    // 自动命名必须从 builder-20 起；这正是 9/9 撞名场景里「账本补齐后」的正确行为。
+    const full = new Set(['lead', ...Array.from({ length: 19 }, (_, i) => (i === 0 ? 'builder' : `builder-${i + 1}`))]);
+    assert.equal(roster.nextTeammateName('builder', full), 'builder-20',
+      '历史名字全部在 taken 里时自动命名必须给下一个空闲名');
+    return true;
+  });
+
   await check('历史名第三读法：必须读 Lead 日志的 subagent/catalog 事件（2026-11-29 第二轮 10/10 历史撞名的修复）', () => {
     // 真机第二轮实测：跨宿主重启后不传 name 连续 10 次撞死在上一轮用过的 "builder" 上。
     // 根因：rc.3 上 "team/member" 事件不存在（本会话日志实测 0 条）、投影缓存是 rc.2 的
@@ -5083,7 +5108,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2010-2015）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2025-2030）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
