@@ -314,6 +314,25 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('历史名第三读法：必须读 Lead 日志的 subagent/catalog 事件（2026-11-29 第二轮 10/10 历史撞名的修复）', () => {
+    // 真机第二轮实测：跨宿主重启后不传 name 连续 10 次撞死在上一轮用过的 "builder" 上。
+    // 根因：rc.3 上 "team/member" 事件不存在（本会话日志实测 0 条）、投影缓存是 rc.2 的
+    // agentTeam 键、listMembers 已被官方删除（drift-check 钉死"被删且必须真没了"）——
+    // historicalMemberNames 三种读法全空。而官方判重（reserveName → catalogNames）读的
+    // 恰恰是 Lead 会话日志里的 subagent/catalog 事件（subagentCatalogProjectionDefinition，
+    // data 形状 {version:3, childId, childCreatedAt, mode, label, name}，append-only 跨重启）。
+    // 修复 = historicalMemberNames 增加第三读法。这里钉住它必须存在且两种事件类型都收。
+    const runtimeSrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const hAt = runtimeSrc.indexOf('export async function historicalMemberNames');
+    assert.ok(hAt >= 0, 'runtime.js 必须导出 historicalMemberNames');
+    const body = runtimeSrc.slice(hAt, runtimeSrc.indexOf('\n}', hAt + 2000));
+    assert.ok(body.includes("'team/member'"), 'rc.2 的 team/member 读法不许删（旧宿主兼容）');
+    assert.ok(body.includes("'subagent/catalog'"), '必须读 rc.3 的 subagent/catalog 事件（官方判重的同一份账本，跨重启历史累计）');
+    // 必须收 data.name（v3 形状直接在 data 上，不在 data.member 里）
+    assert.ok(/event\.data\?\.name/u.test(body), 'subagent/catalog 的 name 直接在 event.data.name（v3 形状），不许错读到 data.member.name');
+    return true;
+  });
+
   await check('defaultConfig / sanitizeConfig：坏输入永不抛错并给出诊断', () => {
     // 空配置的**完整形状**（cache.keepalive.routes 是 2026-09-30 加上的保活覆盖表）。
     const EMPTY_CONFIG = { version: 1, roles: {}, cache: { keepalive: { routes: {} } } };
