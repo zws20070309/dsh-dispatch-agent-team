@@ -24,14 +24,16 @@
  *   6. disable 之后收窄与提示词段被干净回卷。
  *
  * ── 版本与保真度说明（重要，别当成「跑的就是桌面端那一份」） ────────────────────────
- * 本脚本从插件目录解析 `@deepseek-ai/*`，命中的是 `~/.dsh/profiles/node_modules` 的 junction，
- * 也就是全局 CLI 的 **0.1.5-rc.2** 副本；桌面端实际运行的是 app.asar 里的 **0.1.7-rc.2**。
- * 本测试依赖的四条实现路径两份**逐字一致**（已逐行核对，行号见下），所以结论对运行版本同样成立：
- *   * `tools.view()`     祖先层参与过滤、own 层无条件可见   —— 0.1.5 :2854-2873 / 0.1.7 :2959-2978
- *   * `tools.restrict()` 未知名字抛错、只过滤继承面         —— 0.1.5 :2790-2805 / 0.1.7 :2895-2910
- *   * `systemPrompt.assemble()` 用 merge 取最近同名段       —— 0.1.5/0.1.7 同构（dsh-scope merge :177-181）
- *   * `renderPrompt()` 丢弃空段                            —— 0.1.5/0.1.7 同为 `filter(text => text.length > 0)`
- * `tools/drift-check.cjs` 另外直接从 app.asar 校验 0.1.7 侧 `restrict` 的存在与语义注释。
+ * 本脚本从插件目录解析 `@deepseek-ai/*`，命中的是 `~/.dsh/profiles/node_modules` 的 junction
+ * （全局 CLI 的依赖闭包）；桌面端实际运行的是 app.asar 里那一份。两份的**具体版本号不写死在这里**
+ * ——版本会随升级漂移，写死的数字必然过期误导（P1-E 教训）：实测以 `node tools/drift-check.cjs`
+ * 头两行输出的「宿主版本 / 插件依赖」为准，它每次运行都重新读两份真身。
+ * 「逐行核对一次」不会自动失效，但会**静默过期**——所以这条核对已经从一次性人工动作升级成
+ * drift-check 的「承重函数差分」闸门（10f-4）：junction 份与 asar 份的承重函数归一化后
+ * 必须逐字一致，或差异逐条写在已批准清单里。每次升级后跑 drift-check 即自动重核。
+ * 本测试最初钉的四条实现路径（tools.view / tools.restrict / systemPrompt.assemble /
+ * renderPrompt）仍由 10f-4 覆盖前两条；后两条是构建期同构，官方改动时 drift-check 其余
+ * 形状闸门会先红。
  * 另外本脚本用 `ctx.get('systemPrompt')` 取服务、再用一层 proxy 把 `agent.ctx.systemPrompt`
  * 这样的属性访问转发到 `get()`：生产里它们由 agent 工厂的 `static inject` 提供
  * （dsh-agent-loop/lib/index.js:1481-1488 的 inject 里就有 tools / systemPrompt），

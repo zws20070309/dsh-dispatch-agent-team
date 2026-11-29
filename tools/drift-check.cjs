@@ -1305,6 +1305,86 @@ check('dsh-tools 仍提供 restrict() 且仍是「只过滤继承面」的语义
   return true;
 });
 
+// ── 10f-4) P1-E 差分：测试依赖（junction）与运行依赖（asar）的承重函数必须等价 ─────────────
+// 命题来源：VERIFICATION-PROPOSALS-2026-11-28.md P1-E。integration-test 跑的是 junction 那份
+// （版本透明化里已经写明"不是同一份代码"），而桌面端真正执行的是 asar 里那份。这两份对**承重
+// 函数**必须等价——否则 integration 的 PASS 对运行版不成立。
+// 口径（诚实边界，照提案原文）：这是**文本差分**，证明"实现没变"，不证明"行为相同"。真正的行为
+// 差分需要把两份产物都加载起来跑同一组输入，成本高，本闸门不假装做了它。
+// 两份产物的排版不同（junction=完整源码 2 空格缩进，asar=打包产物 tab 缩进），所以比对前必须
+// 归一化：去注释、去全部空白。归一化之后仍不一致的差异，必须逐条出现在下面的"已批准差异清单"
+// 里 —— 清单是显式的：每一条都要写"为什么两份不同是可接受的"，防止清单变成垃圾桶。
+const LOAD_BEARING_FNS = [
+  {
+    id: 'dsh-tools.restrict',
+    asarFile: 'dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+    asarNeedle: 'restrict(filter) {',
+    junctionSpecifier: '@deepseek-ai/dsh-tools',
+    junctionFile: path.join('lib', 'index.js'),
+    junctionNeedle: 'restrict(filter) {',
+    why: '承重：队员能力面收窄只靠它；integration-test 的 restrict 断言全部跑在 junction 份上',
+  },
+  {
+    id: 'dsh-system-prompt.assemble',
+    asarFile: 'dsh/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js',
+    asarNeedle: 'async assemble(context = {}) {',
+    junctionSpecifier: '@deepseek-ai/dsh-system-prompt',
+    junctionFile: path.join('lib', 'index.js'),
+    junctionNeedle: 'async assemble(context = {}) {',
+    why: '承重：队员卡/PLAYBOOK/TEAMMATE_CARD 的注入顺序由它决定；缓存前缀等价性的前提',
+  },
+];
+/** 已批准差异清单：键 = LOAD_BEARING_FNS.id，值 = 为什么两份不同是可接受的（不许留空串） */
+const APPROVED_DIFFS = {};
+function normalizeForDiff(source) {
+  return source
+    .replace(/\/\/[^\n]*/g, '')            // 行注释
+    .replace(/\/\*[\s\S]*?\*\//g, '')     // 块注释
+    .replace(/\s+/g, '');                    // 全部空白
+}
+/** 从 needle 起切函数体：brace 计数（字符串里可能有花括号，但这两段承重函数没有模板串嵌套，计数法够用且与 functionBodyOf 同级别保守） */
+function fnBodyFrom(source, needle) {
+  const start = source.indexOf(needle);
+  if (start < 0) return '';
+  let depth = 0, opened = false, i = start;
+  for (; i < source.length; i += 1) {
+    if (source[i] === '{') { depth += 1; opened = true; }
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (opened && depth === 0) break;
+    }
+  }
+  return opened && depth === 0 ? source.slice(start, i + 1) : '';
+}
+check('承重函数差分：junction 份与 asar 份归一化后逐字一致，或差异全部在已批准清单里（P1-E）', () => {
+  const { createRequire } = require('node:module');
+  const req = createRequire(path.join(PLUGIN_DIR, 'lib', 'tools.js'));
+  const problems = [];
+  for (const fn of LOAD_BEARING_FNS) {
+    const asarSrc = asar.read(fn.asarFile);
+    if (asarSrc === void 0 || asarSrc === '') { problems.push(`${fn.id}: 读不到 asar 侧 ${fn.asarFile}`); continue; }
+    let junctionSrc;
+    try {
+      junctionSrc = fs.readFileSync(req.resolve(fn.junctionSpecifier), 'utf8');
+    } catch (error) {
+      problems.push(`${fn.id}: 读不到 junction 侧（${error && error.code ? error.code : 'unknown'}）—— 安装期 junction 坏了`);
+      continue;
+    }
+    const asarBody = fnBodyFrom(asarSrc, fn.asarNeedle);
+    const junctionBody = fnBodyFrom(junctionSrc, fn.junctionNeedle);
+    if (asarBody === '' ) { problems.push(`${fn.id}: asar 侧找不到 ${fn.asarNeedle}（函数签名漂了，本闸门判据要跟着改）`); continue; }
+    if (junctionBody === '') { problems.push(`${fn.id}: junction 侧找不到 ${fn.junctionNeedle}`); continue; }
+    const a = normalizeForDiff(asarBody);
+    const j = normalizeForDiff(junctionBody);
+    if (a === j) continue; // 归一化后逐字一致：无需豁免
+    const approved = APPROVED_DIFFS[fn.id];
+    if (typeof approved === 'string' && approved.trim() !== '') continue; // 差异已被批准且写了理由
+    problems.push(`${fn.id}: 归一化后两份实现不同，且没有已批准的差异说明。jaaSar 字节=${a.length}/${j.length}。`
+      + ` 承重理由：${fn.why}。要么同步 lib/ 的判据，要么在 APPROVED_DIFFS 里写明为什么可接受（不许留空）`);
+  }
+  return problems.length === 0 ? true : problems.join(' | ');
+});
+
 // 10g) 官方 TeamTaskId 仍是恒等函数（我们已按此本地实现，不再 import 官方包）
 check('官方 TeamTaskId 仍是恒等函数（本插件本地实现了它）', () => {
   const source = asar.read('dsh/node_modules/@deepseek-ai/dsh-experimental-agent-team/lib/types/types.js') || '';
