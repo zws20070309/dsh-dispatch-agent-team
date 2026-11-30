@@ -3595,6 +3595,34 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(dangling, [], '这些章节指针指向了不存在的章节：' + dangling.join(' | '));
   });
 
+  await check('配置页路由必须先过官方 connection.requestRejection，再走自定义头（2026-11-30 安全披露）', () => {
+    // 披露来源：awesome-dsh-plugin PR #19797 合并时维护者补的条目说明原文——
+    //   「检测到 webServer.register 路由未调用 DSH connection.requestRejection / connection.admit，
+    //     且 engines.dsh 未限定 >=0.2.3」。
+    // 官方语义（宿主 docs/subsystems/web-server.md 的 ctx.connection 一节逐字）：
+    //   requestRejection = "Apply Connection's Host/Origin checks and browser authentication
+    //   to another Web route"，返回拒绝状态码或 undefined。官方 dsh-host-open-in-app 的每个路由
+    //   handler 第一句就是它。这道闸补的正是我们原来两道闸（自定义头 + Origin 同源）盖不住的：
+    //   Host/Origin 栅栏（DNS rebinding）与浏览器登录凭证（本机其它进程直打端口）。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'index.js'), 'utf8');
+    // ① 必须有取服务并调用 requestRejection 的路径
+    assert.ok(/function pickConnection\(ctx\)/u.test(src), 'index.js 必须有 pickConnection（取官方 connection 服务）');
+    assert.ok(/requestRejection\(req\)/u.test(src), 'handleApi 必须调用 connection.requestRejection(req)');
+    // ② 调用抛错时按最严处理（不许因为判不出来就放行）
+    assert.ok(/官方准入校验失败/u.test(src), 'requestRejection 抛错必须按 500 拒绝，不许静默放行');
+    // ③ 顺序：requestRejection 必须出现在自定义头校验**之前**
+    const atRejection = src.indexOf('connection.requestRejection(req)');
+    const atGateHeader = src.indexOf("header('x-dsh-plugin')");
+    assert.ok(atRejection >= 0 && atGateHeader >= 0, '抓不到两道闸的位置（判据漂了）');
+    assert.ok(atRejection < atGateHeader, '官方准入闸必须排在自定义头之前（前者挡 DNS rebinding + 凭证，后者只挡跨站）');
+    // ④ 服务缺席必须降级并留痕，不许静默
+    assert.ok(/未取到官方 connection 服务/u.test(src), 'connection 缺席时必须记诊断（不静默降级）');
+    // ⑤ engines.dsh 必须声明（维护者同一条披露的后半句）
+    const pkg = JSON.parse(readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    assert.ok(typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh !== '', 'package.json 必须声明 engines.dsh（否则装到不支持的宿主上会静默失效）');
+    assert.ok(/0\.2\./u.test(pkg.engines.dsh), 'engines.dsh 必须覆盖 0.2.x 这条线（否则当前 rc 装机会被判不满足）');
+    return true;
+  });
   await check('验证戳：格式说明与查询入口必须存在，且三态可识别（P1-G，observe 模式）', () => {
     // 博客《How the Claude Code team thinks about verification》原话 "we stamp each commit with
     // how it was verified. The stamp even includes 'none'"——本插件的散文习惯（提交 body 写测试
