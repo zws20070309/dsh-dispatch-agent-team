@@ -30,6 +30,25 @@ const { pathToFileURL } = require('node:url');
 
 const LIB = path.join(__dirname, '..', 'lib');
 const PLUGIN_DIR = path.join(__dirname, '..');
+
+// ── 测试隔离：必须在**任何 lib 模块被 import 之前**把 DSH_HOME 指到临时目录 ──────
+// 现场（2026-12-04 实测）：selftest 里有几处 await import 真实 lib/tools.js 与 lib/runtime.js
+// （L3460-3461 / L4185 / L4247 …）。runtime.js 在**模块加载期**就会 recordDiagnostic
+// （loadPersistedRuns 失败、ctx.agents 不可用…），而 recordDiagnostic 会写决策台账
+// （lib/audit.js）。auditLog() 的目录选择是「显式 DSH_HOME 优先，否则 state.home」，
+// 此刻 state.home 还是 undefined、DSH_HOME 又没设 → **落到用户真实 ~/.dsh**。
+// oracle：跑一次 selftest 让真实台账长了 9 行（399→408）。这条隔离就是为了断掉它。
+// 必须放在 require/import 之前：模块一旦被 import，模块级副作用就已经发生，晚了没用。
+const SELFTEST_HOME = mkdtempSync(path.join(os.tmpdir(), 'dat-selftest-home-'));
+process.env.DSH_HOME = SELFTEST_HOME;
+process.on('exit', () => {
+  try {
+    rmSync(SELFTEST_HOME, { recursive: true, force: true });
+  } catch {
+    /* 清理失败不影响退出码 */
+  }
+});
+
 let passed = 0;
 const failures = [];
 /** 环境不满足而未执行的检查组数（junction 悬空等）。非 0 时退出码用 2，与「真实回归失败」的 1 区分开。 */
@@ -4236,6 +4255,28 @@ function functionBodyOf(source, needle) {
     const run = spawnSync(process.execPath, [path.join(__dirname, 'graph-snapshot.cjs')], { encoding: 'utf8' });
     if (run.status === 2) return '快照脚本环境不满足：' + (run.stderr || run.stdout || '').slice(0, 300);
     if (run.status !== 0) return '折叠形状漂移：' + (run.stdout + run.stderr).slice(0, 500);
+    return true;
+  });
+
+  await check('测试隔离：selftest 必须把 DSH_HOME 指到临时目录（否则会写进用户真实 ~/.dsh）', () => {
+    // 现场（2026-12-04 实测）：selftest 里有几处 await import 真实 lib/runtime.js，
+    // 它在**模块加载期**就 recordDiagnostic，而那条会写决策台账。DSH_HOME 没设时
+    // auditLog() 落到用户真实 ~/.dsh —— oracle：跑一次 selftest 真实台账长了 9 行。
+    // 这条门检查「隔离代码在前、且真的设了 env」。
+    const src = readFileSync(path.join(__dirname, 'selftest.cjs'), 'utf8');
+    const setAt = src.indexOf("process.env.DSH_HOME = SELFTEST_HOME");
+    assert.ok(setAt > 0, 'selftest 没有把 DSH_HOME 指到临时目录 —— 会污染用户真实 ~/.dsh');
+    // 必须早于任何真实 lib 模块的 import（模块加载期的副作用一旦发生，晚了就没用）
+    const importAt = src.indexOf("await import(pathToFileURL(path.join(__dirname, '..', 'lib'");
+    if (importAt > 0) {
+      assert.ok(setAt < importAt,
+        'DSH_HOME 的赋值晚于第一次 import 真实 lib 模块 —— 模块级副作用已经写进真实目录了');
+    }
+    // 且运行时确实生效（不是只写了字符串）
+    assert.ok(typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== '',
+      '运行时 DSH_HOME 是空的');
+    assert.ok(process.env.DSH_HOME.includes('dat-selftest-home-'),
+      '运行时 DSH_HOME 不是本测试的临时目录：' + process.env.DSH_HOME);
     return true;
   });
 
