@@ -373,6 +373,20 @@ async function main() {
     return true;
   });
 
+  // ── 自愈判据必须覆盖新工具（missingTeamTools 用 MEMBER_TEAM_TOOL_NAMES 逐名查）────
+  // 那条自愈路径在每个 turn/start 检查「队员的团队工具面还在不在」，缺了就重装
+  // （runtime.js:3127 的 missingTeamTools(live.ctx)）。它遍历的正是 MEMBER_TEAM_TOOL_NAMES
+  // —— 名单里少一个名字，那个工具**装丢了也不会被自愈**。
+  // 这里用真实视图核：名单里每个名字都必须能在 scout 的视图里查到。
+  check('自愈判据：MEMBER_TEAM_TOOL_NAMES 里每个名字都必须能在队员真实视图里查到（否则丢装不会被修）', () => {
+    const view = new Set(scoutTools);
+    const notVisible = roster.MEMBER_TEAM_TOOL_NAMES.filter((name) => !view.has(name));
+    if (notVisible.length > 0) {
+      return `这些名字在队员视图里查不到，自愈会以为「不缺」而不重装：${notVisible.join(', ')}`;
+    }
+    return true;
+  });
+
   check('队员拿不到 goal / 子代理 / Lead 专属开关；Lead 拿得到', () => {
     const leaked = roster.TEAMMATE_TOOL_DENY.filter((name) => scoutTools.includes(name));
     if (leaked.length > 0) return `队员竟然还能看到：${leaked.join(', ')}（restrict 没生效）`;
