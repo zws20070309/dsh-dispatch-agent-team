@@ -1432,3 +1432,49 @@ URL 级事实：**必须**用 `key: '@zws/dsh-dispatch-agent-team'`；`view: 'su
 - 不确定就停下来问 `lead`，不要猜着写下去。
 - 完成汇报（`send_message` 给 `lead`）必须包含：改了哪些文件、每个关键 API 的证据行号、
   你实际跑过什么验证、还剩什么没验证。
+
+---
+
+## 8. 宿主耦合面 × 破了会看到什么（症状映射，2026-12-04）
+
+**为什么需要这一节**：`tools/drift-check.cjs` 的报错是「期望在 X 文件找到 Y，实际没有」——
+**精确但没有症状映射**。运维视角缺的是「所以我会看到什么」。`INTERFACES.md` 是契约清单、
+drift-check 是可执行对账，两者合起来比「人工 checklist」强；缺的正是这一列症状。
+
+**怎么用**：看到左列症状时，直接跳到对应耦合面去查，不用从 1415 行契约里翻。
+drift-check 红的时候，它会给「精确位置」；这一节给「用户会怎么感知」。
+
+| 耦合面 | 用什么（真值在代码里） | 破了会看到什么症状 |
+|---|---|---|
+| `systemPrompt.section` 注册 | `ctx.effect(() => systemPrompt.section({name, order, text}))` | `/team` 还在但 Lead **不遵守调度纪律**（PLAYBOOK 没注入）；队员之间提示词不再逐字节相同（缓存命中率掉） |
+| `ctx.effect` 里用属性访问取服务 | 必须先在 apply 里 `serviceOf(ctx,'systemPrompt')` 再进 effect | **静默**：整段 PLAYBOOK 消失，只有一条诊断（2026-09-28 真实故障） |
+| `ctx.inject(['commands','tools'])` | 控制面注册在 **preset 作用域** | 所有 preset 都能看到 `/team`（越界，2026-09-28 实测）；或反过来 `/team` 完全不存在 |
+| `tools.register`（九个团队工具） | 注册进 agent 作用域；同名会 `already registered in this scope` | 开团后 spawn 报「工具已注册」→ 角色/模型参数全丢；页面「Team 暂不可用」 |
+| `tools.restrict({ deny })` | 只过滤**继承面**，摘不掉 own 层 | 队员仍能拿到 `spawn_teammate` / `interrupt_agent`（本插件的新手最容易踩） |
+| `tools.guard`（冻结验收文件） | `scoped.tools.guard(guard)`，拒绝是**终局** | 队员改掉测试文件而验收照样通过（判据被判定对象改写） |
+| `agent/created` / `agent/disposed` | 同步回调里装覆盖与工具面 | 队员第一步用**继承来的**组合与模型（角色配置第一步不生效，2026-11-17 真机） |
+| `agent/pre-step` **select** | 新宿主主路（0.2.1-alpha.4 起） | 角色模型不生效，且报 `agent/request proposed "X" after step preparation fixed "Y"` |
+| `agent/request` waterfall | 旧宿主兼容路 | 新宿主上它**不能改模型**（会抛）；只在旧宿主生效 |
+| `subagents.rootOf / listDescendants` | rc.3 的成员枚举与树根解析 | **队员互发消息失效**：队员 `list_agents` 只看到自己（2026-12-04 修的就是这条） |
+| `subagents.sendMessage` | 只拒「发给自己」，不要求发件人是祖先 | 队员之间发不出消息（但通常不是它的错：是名字解析/名单不全） |
+| `subagents.namesOf` | 取队员的 model-facing 名字 | `report_result` 的任务坐标对不上（症状只是「task_id 不在你名下」） |
+| `subagents.startActivation`（rc.3） | `delivery:'parent'` + continuable | 队员不是常驻的：一次跑完就没了，`send_message` 唤不醒 |
+| `agentTeams` 任务板四件套 | `createTask/getTask/listTasks/updateTask`（rc.3 仍在） | 任务板永远是空的；或 claim/complete 报 revision 冲突 |
+| `agentTeams.setEnabled/isEnabled` | 官方团队开关（**本插件只读**） | 若误调 setEnabled：与官方 UI 抢开关；只读失败：`/team` 报「请在插件页启用官方行」 |
+| `workspaceRegistry.archiveSession` | `{ stopActivity }` | 归档变空操作；或把还在跑的队员停掉（自动归档必须传 `false`） |
+| `webServer.register` | `kind:'exact'` + handler | **配置页整页打不开**（唯一数据通道没了），但团队能力仍可用 |
+| `connection.requestRejection` | 写路由的官方准入闸 | 配置页 403/401（准入闸判拒绝）；或降级为「只有自定义头」，日志里有一条 warn |
+| `ctx.locale` | `getSnapshot().active` 决定中英 | 页面语言与宿主设置不一致（或整页英文/中文不切换） |
+| `settings.prepareDocument` | 定位 DSH 主目录 | 配置写到错的目录；状态文件里 `configPath` 异常 |
+| `ctx.llm.resolveModelInfo` | 思考强度档位 | 选了 `reasoning_effort` 但被丢弃（宿主抛 UNSUPPORTED_REASONING_EFFORT） |
+| `loader.import`（executor 预热） | 批量调用档（native / ptc） | 队员「批量调用」开关不生效：该给 run_code 的给了原生工具 |
+| `ctx.slots.register`（客户端） | `plugins.detail.section` / `main` | 配置页那一块**整块不渲染**（服务器端一切正常，只有页面空白） |
+
+### 症状 → 先查哪张表
+
+- 「`/team` 没有这个指令」→ 控制面注册面（第 3 行）或 preset 是否被选中。
+- 「开团了但队员不听话 / 不按简报干活」→ PLAYBOOK 注入（第 1–2 行）。
+- 「队员说不认识队友」→ 树根解析（第 10 行，2026-12-04 的修复）。
+- 「报告绑不上任务」→ `namesOf`（第 12 行）。
+- 「配置页空白 / 打不开」→ webServer 路由（第 17 行）或准入闸（第 18 行）。
+- 「模型没按角色走」→ pre-step select（第 8 行）与 agent/request（第 9 行）**两条路都要在**。
