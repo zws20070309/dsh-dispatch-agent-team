@@ -4465,7 +4465,54 @@ function functionBodyOf(source, needle) {
     assert.equal(ok.logs[0].note, '第 3 段是失败点');
   });
 
-    await check('placeholderMarker：三档结构判据 —— 真回显零误判优先于漏判（2026-12-04 两轮真机）', () => {
+    await check('handoff_evidence：相对 cwd 必须判 unknown（真机第七轮：结果会随进程 cwd 变）', () => {
+    // 真机事实（session-0c11603e 第七轮，builder-5 与我共同确认）：
+    // 只判 cwd 非空就往下拼，于是 cwd: '.probe-tmp/round7'（相对）拼出的 target 仍是相对路径
+    // → existsSync 按**进程 cwd** 解析 → 又踩回「拿进程 cwd 当基准」的老坑。
+    // 实测同一个输入：在 D:\Desktop\临时 下 exists、在插件目录下 missing。
+    // 相对 cwd 与「没给 cwd」在可信度上完全等价：都定不了基准。
+    const v = handoffTools.validateHandoff({
+      summary: 's', claims: ['c'],
+      commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+      logs: [{ path: 'some/real.log', cwd: '.probe-tmp/round7' }],
+    });
+    assert.equal(v.logs[0].exists, 'unknown', '相对 cwd 必须判 unknown（判 missing 会冤枉真写了日志的人）：' + JSON.stringify(v.logs[0]));
+    assert.equal(v.logs[0].basis, 'relative-cwd', '必须记下原因是 relative-cwd（否则提示语会说成「没给 cwd」，误导发件人）');
+    // 措辞必须点明「cwd 得是绝对路径」，不能说成「没给 cwd」。
+    const text = handoffTools.formatHandoff({ ...v, fromName: 'x', fromRole: '' });
+    assert.ok(text.includes('绝对路径'), '正文没点明 cwd 必须是绝对路径：' + text.slice(0, 500));
+    assert.ok(!text.includes('相对路径且没给 cwd'), '给了相对 cwd 的人被说成「没给 cwd」（措辞误导）：' + text.slice(0, 500));
+  });
+
+  await check('handoff_evidence：logs 六组真机对照（A~F）逐一复现', () => {
+    // 全部取自 session-0c11603e 第六/七轮的真实载荷与期望值。
+    const mk = (logs) => handoffTools.validateHandoff({
+      summary: 's', claims: ['c'],
+      commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+      logs,
+    });
+    const counts = (v) => ({
+      missing: v.logs.filter((l) => l.exists === 'missing').length,
+      unknown: v.logs.filter((l) => l.exists === 'unknown').length,
+    });
+    // A：相对 + 无 cwd → 全 unknown（不许判 missing）
+    assert.deepEqual(counts(mk([{ path: 'a/real.log' }, { path: 'a/no.log' }])), { missing: 0, unknown: 2 }, 'A 组：相对+无cwd 必须全 unknown');
+    // B：相对 + cwd → 一个 exists 一个 missing
+    assert.deepEqual(counts(mk([{ path: 'package.json', cwd: process.cwd() }, { path: 'no-such-xyz.log', cwd: process.cwd() }])), { missing: 1, unknown: 0 }, 'B 组：相对+cwd 必须能判');
+    // C：绝对 → 不受 cwd 影响
+    assert.deepEqual(counts(mk([{ path: process.cwd() + '/package.json' }, { path: process.cwd() + '/no-such-xyz.log' }])), { missing: 1, unknown: 0 }, 'C 组：绝对路径必须能判');
+    // D：混合四情况（第六轮最关键的对照）
+    const d = counts(mk([
+      { path: 'package.json', cwd: process.cwd() },
+      { path: 'no-such-xyz.log', cwd: process.cwd() },
+      { path: 'package.json' },
+      { path: process.cwd() + '/no-such-xyz.log' },
+    ]));
+    assert.deepEqual(d, { missing: 2, unknown: 1 }, 'D 组：混合四情况必须是 missing=2 / unknown=1（第六轮 bug 正是把它算成 3）');
+    // F：只 unknown 时 missingLogs 必须缺席（两个计数互相独立）
+    assert.deepEqual(counts(mk([{ path: 'a/x.log' }, { path: 'a/y.log' }])), { missing: 0, unknown: 2 }, 'F 组：只 unknown');
+  });
+  await check('placeholderMarker：三档结构判据 —— 真回显零误判优先于漏判（2026-12-04 两轮真机）', () => {
     // 依据（两轮 session-0c11603e，全部真实载荷重放）：
     // 第一版纯子串匹配 → Lead 发真回显包时报 placeholderCommands 2/3（误判）。
     // 第二版加「自述语境」→ 仍误判 2 条（回显里天然有「需自己重跑」，那是本插件源码注释）。
@@ -5718,7 +5765,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2560-2399）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2582-2399）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
