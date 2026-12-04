@@ -426,6 +426,11 @@ Lead 自己复核关键结论后给你最终答案
 > `commands[].output` 写的是「（Lead 侧预期回显，verify 需自己重跑核对）…」——它没跑过。
 > 审查者（verify）在 `report_result.unresolved` 里当场识破了，但那花掉它一整轮。
 
+**两档呈现都能用**（2026-12-04 实测，不是推测）：同一场验收里 builder 是原生档
+（164 个工具，直接调 `handoff_evidence`），verify 是 ptc 档（工具面只有 `run_code`）。
+ptc 档下 `handoff_evidence` **在程序里 `await tools.handoff_evidence({...})` 调用成功**
+（实测 2 次调用、0 次报错），所以「批量调用」开关开着也能互发取证包。
+
 ---
 
 ## 工作区（团队拓扑可视化）
