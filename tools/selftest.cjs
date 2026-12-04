@@ -1149,6 +1149,37 @@ function functionBodyOf(source, needle) {
       'withNote 不许在 noteChanged 为假时整体短路 —— 那会把僵尸提示一起吞掉（它必须不受去重限制）');
   });
 
+  await check('model 覆盖说明：全员无 model 也必须有提示（真机第十一轮从 list_agents 形状挖出）', () => {
+    // 真机事实（session-0c11603e 第十一轮 seq=2240）：11 名队员里 1 个有 model、10 个没有，
+    // 命中混合档，提示正常。但**全员都没有**这一档原来和「全员都有」一样返回 undefined。
+    // 这两档信息量完全相反：全员都有 = 无事可说；全员都没有 = 宿主刚重启（进程内账本清空），
+    // 而页面上「11 个队员一个 model 都没有」看起来像插件坏了 / 数据丢了。
+    // 越需要解释的那一档越沉默 —— 这是缺陷。
+    const mk = (n, withModel) => Array.from({ length: n }, (_, i) => ({
+      id: 'b' + i, name: 'builder-' + i, role: 'teammate', status: 'inactive',
+      ...(i < withModel ? { model: 'hy4flash-free' } : {}),
+    }));
+    // ① 全员都有 → 无提示（没有信息量）
+    assert.equal(roster.modelCoverageNote(mk(5, 5)), undefined, '全员都有 model 时不该有提示（没有信息量）');
+    // ② 全员都没有 → **必须**有提示，且要说清「全部」与「常见于刚重启」
+    const allEmpty = roster.modelCoverageNote(mk(5, 0));
+    assert.equal(typeof allEmpty, 'string', '全员都没有 model 时必须有提示（否则看起来像插件坏了）：' + String(allEmpty));
+    assert.ok(allEmpty.includes('全部'), '全员都没有时必须说「全部」，不能说成「部分」：' + allEmpty);
+    assert.ok(allEmpty.includes('重启'), '必须点明常见于宿主刚重启（那是真因）：' + allEmpty);
+    assert.ok(allEmpty.includes('刻意不填猜测值'), '必须说明为什么留空（填错比留空更糟）：' + allEmpty);
+    // ③ 混合 → 说「N/M 名没有它」，不许说成「全部」
+    const mixed = roster.modelCoverageNote(mk(5, 2));
+    assert.equal(typeof mixed, 'string');
+    assert.ok(mixed.includes('3/5'), '混合档必须给出准确比例：' + mixed);
+    assert.ok(!mixed.includes('全部'), '混合档不许说「全部」：' + mixed);
+    // ④ 单个队员也没有 → 同样要提示（0/1 也是「全员没有」）
+    const single = roster.modelCoverageNote(mk(1, 0));
+    assert.equal(typeof single, 'string', '单个队员没有 model 时也要提示');
+    // ⑤ 没有队员 → 无提示（没什么可说）
+    assert.equal(roster.modelCoverageNote([]), undefined, '没有队员时不该有提示');
+    // ⑥ 只有 lead 行、没有 teammate → 无提示
+    assert.equal(roster.modelCoverageNote([{ id: 'l', name: 'lead', role: 'lead', status: 'running' }]), undefined, '只有 lead 时不该有提示');
+  });
   await check('model 覆盖说明：混合情况必须给出真因，不许让人以为是数据迁移（第七轮）', async () => {
     // 真机依据（2026-11-15 第七轮 session-987dedcf）：同一份 list_agents 里 14 个队员没有 model、
     // 3 个有。验收方推断「新队员有、旧队员没有，是数据迁移遗留」——**归因错了**。
@@ -1176,7 +1207,14 @@ function functionBodyOf(source, needle) {
       { id: 'a', name: 'scout', role: 'teammate', status: 'inactive', diagnostics: [] },
       { id: 'b', name: 'builder', role: 'teammate', status: 'inactive', diagnostics: [] },
     ];
-    assert.equal(roster.modelCoverageNote(noneHave), undefined, '全都没有时也不该刷（那是重启后的正常态）');
+    // 2026-12-04 第十一轮修正：原来这里断言「全都没有时也不该刷」。
+    // 但「全员都没有」恰恰是**最需要解释**的一档（宿主刚重启，进程内账本清空），
+    // 页面上「11 个队员一个 model 都没有」看起来像插件坏了 / 数据丢了。
+    // 现在必须给提示，且说清「全部」与「常见于刚重启」。
+    const noneNote = roster.modelCoverageNote(noneHave);
+    assert.equal(typeof noneNote, 'string', '全员都没有 model 时必须给提示（否则看起来像插件坏了）');
+    assert.ok(noneNote.includes('全部'), '必须说「全部」而不是「部分」：' + noneNote);
+    assert.ok(noneNote.includes('重启'), '必须点明常见于宿主刚重启：' + noneNote);
     // Lead 行不计入统计（它不参与 model 校正）。
     const onlyLead = [{ id: 'l', name: 'lead', role: 'lead', status: 'running', diagnostics: [] }];
     assert.equal(roster.modelCoverageNote(onlyLead), undefined);
