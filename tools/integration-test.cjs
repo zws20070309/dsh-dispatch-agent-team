@@ -471,7 +471,7 @@ async function main() {
   // ── 2.5) skill：队员能调，且「工具可见性 ↔ 技能目录」绑定（2026-10-07 新增）──────
   //
   // 为什么要有这一组：`skill` 是 preset 行带来的工具（presets/dispatch-mode.patch.yml:142-146），
-  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1082），所以队员天然保留它 ——
+  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1116），所以队员天然保留它 ——
   // 于是「队员能不能用 skill」这件事**没有任何闸门**。谁哪天把 skill 加进 deny 名单，队员会
   // 同时失去工具**和**技能目录，而插件照常加载、/team 照常可用、配置页照常渲染：与 2026-10-07
   // 修掉的「/team 静默拒收附件」是同一类失效模式（坏了不报，只是能力没了）。
@@ -3177,17 +3177,55 @@ async function main() {
       },
       { agent: { id: 'scout-agent' } },
     );
-    check('handoff_evidence：自称占位的 output 必须当场回执给发件人（工具验不了真假，但认得自称）', () => {
+    check('handoff_evidence：启发式命中的条目必须当场回执给发件人，并**承认这是在猜**', () => {
       if (result.accepted !== true) return JSON.stringify(result);
       if (result.placeholderCommands !== 1) return 'placeholderCommands=' + String(result.placeholderCommands) + '，期望 1';
       const notes = Array.isArray(result.diagnostics) ? result.diagnostics : [];
-      if (!notes.some((item) => typeof item === 'string' && item.includes('占位'))) {
-        return '没有给出发件人可见的提醒：' + JSON.stringify(result.diagnostics);
+      // 2026-12-04 第三轮：措辞从「占位」改成「不是实证」，并新增「有 N 条没写 ran」这条自曝。
+      // 断言不许绑死字面量，但必须确实给出了可执行的提醒。
+      if (!notes.some((item) => typeof item === 'string' && item.includes('不是实证'))) {
+        return '没有给出「这条不是实证」的提醒：' + JSON.stringify(result.diagnostics);
+      }
+      // 启发式兜底时必须承认在猜（用户裁决：启发式只能当兜底，且在回执里承认）。
+      if (!notes.some((item) => typeof item === 'string' && item.includes('ran'))) {
+        return '没提示发件人可以用 ran 消除歧义：' + JSON.stringify(result.diagnostics);
       }
       // 投递正文里也要标出来 —— 审查者要能一眼跳过，不浪费复算。
       const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
-      if (!text.includes('自称占位')) return '投递正文里没有标记占位条目：' + text.slice(0, 200);
+      if (!text.includes('疑似占位')) return '投递正文里没有标记启发式命中：' + text.slice(0, 200);
+      if (!text.includes('这是猜的')) return '投递正文里没承认在猜：' + text.slice(0, 200);
       if (!text.includes('1/2')) return '投递正文里没有占位计数：' + text.slice(0, 300);
+      return true;
+    });
+
+    // ── 自报 ran 优先（2026-12-04 第三轮，用户裁决的根治方案）──────────────────────
+    // 真链路：经 validateHandoff 规范化 → formatHandoff 渲染 → 真实投递。
+    // 两个方向都要钉：ran:false 必须被标（哪怕 output 像真回显）；ran:true 必须不被推翻（哪怕 output 含判据词）。
+    handoffSent.length = 0;
+    const declared = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '自报 ran 的两个方向',
+        claims: ['c1'],
+        commands: [
+          { command: 'node a.mjs', output: 'NODE_VERSION=v24.14.1\nEXIT_CODE=0', ran: false },
+          { command: 'node b.mjs', output: '预期回显：这是被测字符串，但我真跑过它', ran: true },
+          { command: 'node c.mjs', output: 'v24.14.1' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：ran 自报是唯一真值（false 必标、true 不被启发式推翻、没写才算猜）', () => {
+      if (declared.accepted !== true) return JSON.stringify(declared);
+      if (declared.placeholderCommands !== 1) return 'placeholderCommands=' + String(declared.placeholderCommands) + '，期望 1（只有 ran:false 那条）';
+      if (declared.guessedCommands !== 1) return 'guessedCommands=' + String(declared.guessedCommands) + '，期望 1（只有没写 ran 那条）';
+      const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
+      if (!text.includes('发件人自报没跑')) return 'ran:false 没被标出来：' + text.slice(0, 400);
+      // 关键：ran:true 那条的 output 里逐字含「预期回显」，但自报优先，正文里不许把它标成占位。
+      const lines = text.split('\n');
+      const idxTrue = lines.findIndex((l) => l.includes('node b.mjs'));
+      if (idxTrue < 0) return '正文里找不到 node b.mjs 那一行';
+      if (lines[idxTrue].includes('占位')) return 'ran:true 被启发式推翻了：' + lines[idxTrue];
       return true;
     });
     // 反向：全真回显时不许出现任何占位字样（否则真干活的人被冤枉）。

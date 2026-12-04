@@ -128,6 +128,14 @@ export const ASK_LEAD_TOOL_NAME;          // 'ask_lead'（队员专用）
 export const HANDOFF_TOOL_NAME;           // 'handoff_evidence'（两侧都有：队员→队员 / Lead→审查者）
 export const HANDOFF_LIMITS;              // 该工具每个字段的上限（与 REPORT_LIMITS 同口径，防整段日志灌入）
 export function placeholderMarker(output); // -> 命中的自述词 | ''。识别「这条 output 是占位不是实证」。
+export function commandRan(command);     // -> {ran:boolean, source:'declared'|'heuristic', marker:string}
+                                          //    **自报优先，启发式兜底**（2026-12-04 用户裁决）：
+                                          //    commands[] 新增可选 ran:boolean；给了它就是唯一真值，
+                                          //    启发式完全不参与（ran:false 零歧义；ran:true 不许被推翻）。
+                                          //    没给才退回 placeholderMarker 猜，且返回值里如实标 source=heuristic，
+                                          //    让发件人知道「工具在猜」并提示下次直接写 ran。
+                                          //    依据：placeholderMarker 连出三版、两版被真机证伪，
+                                          //    说明「猜人类意图」这条路本身在打滑 —— 那是发件人自己知道的事。
 export const STRONG_PLACEHOLDER_MARKERS; // 强陈述词表（预期回显/示例输出/没有真跑…），位置无关
 export const FIRST_PERSON_MARKERS;        // 第一人称自述词（我没有真跑…），只在 ≤ FIRST_PERSON_LIMIT 的短文本里认
 export const WEAK_PLACEHOLDER_MARKERS;    // 弱词（占位/TODO/PLACEHOLDER/示意/待补），只有整段恰好只剩它才算
@@ -637,7 +645,7 @@ provider/adapter 集合），并为每个 provider/model 调 `ctx.llm.resolveMod
 两条官方事实（对着装机 0.2.0-rc.2 复核）：
 
 1. `skill` 工具由 preset 行带来（`presets/dispatch-mode.patch.yml:142-146` 的
-   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:1082`）。
+   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:1116`）。
    注意 `lib/tools.js:$ln-987` 的 `include` 名单只过滤**本插件自己那 15 个团队工具**
    （注释原话：「名单外的工具连 schema 都不注册」），**不动** preset 继承来的工具面。
 2. 目录注入在 `dsh-tool-skill/lib/index.js:203-236`：挂在 `agent/pre-step` 上，注入一条
