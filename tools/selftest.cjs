@@ -220,6 +220,17 @@ function functionBodyOf(source, needle) {
     for (const name of ['create_goal', 'get_goal', 'update_goal', 'subagent', 'subagent_fork', 'workflow']) {
       assert.ok(roster.TEAMMATE_TOOL_DENY.includes(name), `TEAMMATE_TOOL_DENY 缺少 ${name}`);
     }
+    // ── 队员**必须能调**的 own 层工具不许进 deny（2026-12-04）────────────────────
+    // restrict 只过滤**继承面**，摘不掉队员自己那一层注册的工具；而 deny 里写一个
+    // own 层的工具名会命中的是 restrict 的「unknown global tool」分支（多一条噪音诊断），
+    // 摘不掉它，反而让「它到底被禁了没有」变得看不出来。
+    // handoff_evidence 是队员互发取证包的入口，进了 deny 就等于这条能力彻底没有。
+    for (const name of [roster.REPORT_TOOL_NAME, roster.ASK_LEAD_TOOL_NAME, roster.HANDOFF_TOOL_NAME]) {
+      assert.ok(!roster.TEAMMATE_TOOL_DENY.includes(name),
+        `${name} 是队员 own 层工具，进了 TEAMMATE_TOOL_DENY 只会产生噪音诊断，且会让「禁了没有」看不出来`);
+      assert.ok(roster.MEMBER_TEAM_TOOL_NAMES.includes(name),
+        `${name} 必须出现在 MEMBER_TEAM_TOOL_NAMES 里（否则队员根本没有它）`);
+    }
 
     const muteNames = roster.TEAMMATE_SECTION_MUTES.map((mute) => mute.name);
     assert.equal(new Set(muteNames).size, muteNames.length, 'TEAMMATE_SECTION_MUTES 段名有重复');
