@@ -4465,7 +4465,68 @@ function functionBodyOf(source, needle) {
     assert.equal(ok.logs[0].note, '第 3 段是失败点');
   });
 
-    await check('handoff_evidence：相对 cwd 必须判 unknown（真机第七轮：结果会随进程 cwd 变）', () => {
+    await check('handoff_evidence：cwd 的边界形态（盘符相对根 / UNC / 正斜杠 / .. / 空白）判据不许漂', () => {
+    // 依据（2026-12-04 第八轮，builder-5 逐条点名的遗漏）：上一轮只测了「相对 cwd」这一种，
+    // 而 Windows 上「看起来像绝对路径」的形态有一整族，任何一种判错都会让基准错位：
+    //   * `C:foo`（盘符相对根）—— 最险：它长得像绝对，但语义是「C 盘当前目录下的 foo」，
+    //     没有斜杠就**不是**绝对路径，必须落 relative-cwd；
+    //   * `\\server\share`（UNC）/ `D:/x`（正斜杠）/ `D:\a\..\b`（含 ..）/ 首尾空白 ——
+    //     这些**是**绝对路径，必须走 declared-cwd 分支（判 exists/missing，不许判 unknown）。
+    const stateOf = (cwd) => handoffTools.validateHandoff({
+      summary: 's', claims: ['c'],
+      commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+      logs: [{ path: 'real.log', cwd }],
+    }).logs[0];
+    // ① 必须判 relative-cwd 的（长得像绝对但不是）
+    for (const cwd of ['C:foo', '.', '..', '.probe-tmp/x']) {
+      const got = stateOf(cwd);
+      assert.equal(got.exists, 'unknown', 'cwd=' + JSON.stringify(cwd) + ' 必须判 unknown（相对 cwd 定不了基准）：' + JSON.stringify(got));
+      assert.equal(got.basis, 'relative-cwd', 'cwd=' + JSON.stringify(cwd) + ' 的 basis 必须是 relative-cwd：' + JSON.stringify(got));
+    }
+    // ② 必须当成绝对基准的（判 exists/missing，不许 unknown）
+    for (const cwd of ['D:/Desktop', 'D:\\Desktop', '\\\\server\\share', '  D:\\Desktop  ']) {
+      const got = stateOf(cwd);
+      assert.notEqual(got.exists, 'unknown', 'cwd=' + JSON.stringify(cwd) + ' 是绝对路径，不该判 unknown：' + JSON.stringify(got));
+    }
+  });
+
+  await check('handoff_evidence：结论必须与**进程 cwd 无关**（跨 cwd 机器断言，不靠肉眼比输出）', () => {
+    // 依据（2026-12-04 第八轮，builder-5 的方法学建议）：
+    // 这个缺陷的本质就是「结论依赖进程 cwd」，所以证据必须是「换 cwd 结论不变」，
+    // 而且要用**机器断言**而不是人眼比对三份输出（微小差异容易漏）。
+    // 这里直接操纵 cwd 变量：同一批载荷在三个差异极大的 cwd 下必须给出完全相同的 state。
+    const scenarios = [
+      { path: 'some/real.log' },
+      { path: 'real.log', cwd: '.probe-tmp/x' },
+      { path: 'real.log', cwd: 'C:foo' },
+      { path: 'real.log', cwd: '.' },
+    ];
+    const snapshot = () => scenarios.map((entry) => {
+      const got = handoffTools.validateHandoff({
+        summary: 's', claims: ['c'],
+        commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+        logs: [entry],
+      }).logs[0];
+      return got.exists + (got.basis ? '/' + got.basis : '');
+    });
+    const original = process.cwd();
+    const results = [];
+    try {
+      for (const dir of [original, require('node:os').tmpdir(), require('node:path').parse(original).root]) {
+        process.chdir(dir);
+        results.push({ dir, snap: snapshot() });
+      }
+    } finally {
+      process.chdir(original);
+    }
+    const first = JSON.stringify(results[0].snap);
+    for (const r of results) {
+      assert.equal(JSON.stringify(r.snap), first, 'cwd=' + r.dir + ' 下结论变了（说明仍在拿进程 cwd 当基准）：' + JSON.stringify(r.snap));
+    }
+    // 顺带钉住：这些场景本身必须真的覆盖到 unknown（否则断言空转）。
+    assert.ok(results[0].snap.filter((x) => x.startsWith('unknown')).length >= 4, '夹具没覆盖到 unknown 档，断言空转：' + first);
+  });
+  await check('handoff_evidence：相对 cwd 必须判 unknown（真机第七轮：结果会随进程 cwd 变）', () => {
     // 真机事实（session-0c11603e 第七轮，builder-5 与我共同确认）：
     // 只判 cwd 非空就往下拼，于是 cwd: '.probe-tmp/round7'（相对）拼出的 target 仍是相对路径
     // → existsSync 按**进程 cwd** 解析 → 又踩回「拿进程 cwd 当基准」的老坑。
