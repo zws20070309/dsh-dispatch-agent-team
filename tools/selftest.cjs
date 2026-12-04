@@ -4465,23 +4465,56 @@ function functionBodyOf(source, needle) {
     assert.equal(ok.logs[0].note, '第 3 段是失败点');
   });
 
-  await check('placeholderMarker：只认**明确自述**的占位词，不猜语义（宁可漏判也不误判真跑过的）', () => {
-    // 依据（2026-12-04 真机 session-0c11603e）：Lead 自己发的取证包里 commands[].output 写的是
-    // 「（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=…」——它没跑过。
-    // verify 在 report_result.unresolved 里当场识破，但那花掉它一整轮去分辨真假。
-    // 判据刻意保守：误判（把真跑过的判成占位）会让真干活的人被要求重跑，比漏判更贵。
+    await check('placeholderMarker：三档结构判据 —— 真回显零误判优先于漏判（2026-12-04 两轮真机）', () => {
+    // 依据（两轮 session-0c11603e，全部真实载荷重放）：
+    // 第一版纯子串匹配 → Lead 发真回显包时报 placeholderCommands 2/3（误判）。
+    // 第二版加「自述语境」→ 仍误判 2 条（回显里天然有「需自己重跑」，那是本插件源码注释）。
+    // 第三版（当前）= 三档结构判据。下面每一条都是**真机上真的出现过**的载荷。
+    // ① 强陈述：本身就是「没跑」的断言，位置无关。
     assert.equal(roster.placeholderMarker('（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=v24.14.1'), '预期回显');
-    assert.equal(roster.placeholderMarker('示例输出：待补'), '示例输出', '先命中哪个就返回哪个（顺序即优先级）');
-    assert.equal(roster.placeholderMarker('TODO 等它跑完再填'), 'TODO');
-    // 真实回显必须**一个都不命中** —— 这是这条闸门最重要的一半。
+    assert.equal(roster.placeholderMarker('预期输出：A1B0E6A9…（占位写法之二）'), '预期输出');
+    assert.equal(roster.placeholderMarker('示例输出：hello'), '示例输出');
+    // 返回的是**最具体**命中的那个词（表顺序即优先级），所以这里是「我没有真跑」而不是「没有真跑」。
+    assert.equal(roster.placeholderMarker('这条是占位，我没有真跑'), '我没有真跑', '第一人称自述必须认出来');
+    // ② 弱词：只有整段恰好只剩它才算。
+    assert.equal(roster.placeholderMarker('（占位）'), '占位');
+    assert.equal(roster.placeholderMarker('TODO'), 'TODO');
+    assert.equal(roster.placeholderMarker('PLACEHOLDER'), 'PLACEHOLDER');
+    // ③ 真回显必须**一个都不命中** —— 这是本闸门最重要的一半。
+    // 每一条都来自真机（Lead 的误判对照包 seq=411/846/856 与普通回显）。
     for (const real of [
       'NODE_VERSION=v24.14.1\nCURRENT_TIME_ISO=2026-12-04T10:24:03.446Z\nCALC_RESULT=42\nEXIT_CODE=0',
-      '41 行；log:40 SHA256 = a1b0e6a9…（四方一致）',
-      'ASSERT FAILED: expected 42, got 40',
+      'ASSERT FAILED: expected 42, got 40\nEXIT_CODE=1',
       'Get-FileHash → A1B0E6A9881ECC1DF5D034841C678DA287472264DCAF207C79D3A0560B70426E',
+      // grep 命中源码注释（其中一条含「需自己重跑」，那是本插件自己的注释文字）
+      'roster.js:109: * 只要 output 里带「预期/占位/示例/待补/需自己重跑」这类自述，就把这条命令标成\nroster.js:110: * 占位而不是实证。',
+      // grep 命中 TODO 注释
+      'tools.js:1234: // TODO: 以后再说',
+      // git log 带 PLACEHOLDER
+      'a1b2c3d feat: add PLACEHOLDER handling',
+      // 文档里的「待补充」/测试名里的「示意」
+      'CHANGELOG: 待补充章节 3',
+      '见示意图 fig-1.png',
+      // 真机探针包原文：裸占位夹在普通词之间，**不是**自述
+      'abc 占位 xyz',
     ]) {
-      assert.equal(roster.placeholderMarker(real), '', '真实回显被误判成占位了（这会让真跑过的人被要求重跑）：' + real.slice(0, 60));
+      assert.equal(roster.placeholderMarker(real), '', '真回显被误判成占位（会让真跑过的人被要求重跑）：' + real.slice(0, 70));
     }
+    // ④ 已知且**故意接受**的漏判：弱词后面跟了别的内容就不再是「整段只剩它」。
+    // 记在这里是为了让后来者知道这是取舍，不是忘了写。
+    assert.equal(roster.placeholderMarker('TODO 等它跑完再填'), '', '这条按严格判据不命中（宁可漏判也不误判）');
+    // ⑤ 空格必须保留（M9 变异：把空格加进 BARE_STRIP_CHARS 会让这条误判）。
+    // 依据：真机探针包 seq=851 的原文就是 `abc 占位 xyz`，去掉空格后正好是「占位」。
+    assert.equal(roster.placeholderMarker('abc 占位 xyz'), '', '删空格会让夹在普通词之间的「占位」被误判');
+    // ⑥ 第一人称只在短文本里认（M10 变异：把 FIRST_PERSON_LIMIT 放大就抓不到）。
+    // 依据：长报告里「我没有真跑」可能是在叙述别人的事或引用旧报告。
+    const longNarration = '上一轮的记录里写着：' + '前情提要'.repeat(60) + '我没有真跑这一条，所以那次的结论不算数。';
+    assert.ok(longNarration.length > roster.FIRST_PERSON_LIMIT, '夹具必须超过限长：' + longNarration.length);
+    assert.equal(roster.placeholderMarker(longNarration), '', '长文本里的「我没有真跑」是叙述不是标注，不该判占位');
+    // ⑦ 首尾空白必须被忽略（M9a 变异：去掉 trim 后「 占位 」会漏判）。
+    // 依据：模型在 output 里多打一个换行/空格很常见，那不该让占位检测失效。
+    assert.equal(roster.placeholderMarker('  占位  '), '占位', '首尾空白不该让占位漏判');
+    assert.equal(roster.placeholderMarker('\n TODO \n'), 'TODO', '换行包裹的 TODO 也必须是占位');
     assert.equal(roster.placeholderMarker(''), '', '空串不是占位');
     assert.equal(roster.placeholderMarker(undefined), '', '非字符串不许抛，返回空串');
   });
@@ -5573,7 +5606,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2357-2361）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2379-2383）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,

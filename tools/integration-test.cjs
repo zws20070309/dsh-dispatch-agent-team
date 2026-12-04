@@ -471,7 +471,7 @@ async function main() {
   // ── 2.5) skill：队员能调，且「工具可见性 ↔ 技能目录」绑定（2026-10-07 新增）──────
   //
   // 为什么要有这一组：`skill` 是 preset 行带来的工具（presets/dispatch-mode.patch.yml:142-146），
-  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1032），所以队员天然保留它 ——
+  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1082），所以队员天然保留它 ——
   // 于是「队员能不能用 skill」这件事**没有任何闸门**。谁哪天把 skill 加进 deny 名单，队员会
   // 同时失去工具**和**技能目录，而插件照常加载、/team 照常可用、配置页照常渲染：与 2026-10-07
   // 修掉的「/team 静默拒收附件」是同一类失效模式（坏了不报，只是能力没了）。
@@ -3205,6 +3205,59 @@ async function main() {
       if (clean.placeholderCommands !== undefined) return '真实回显被标了占位：' + String(clean.placeholderCommands);
       const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
       if (text.includes('占位')) return '投递正文里出现了占位字样：' + text.slice(0, 200);
+      return true;
+    });
+    // ── 真机误判回归（2026-12-04 第二轮，Lead 自己实测踩到）────────────────────
+    // 当时发了一份 commands.output **全是真跑回显**的包：`node -v` 得 v24.14.1，
+    // `Select-String -Pattern "占位"` 得源码注释片段。返回值却报 placeholderCommands: 2。
+    // 根因：第一版判据是纯子串匹配，「占位 / TODO / PLACEHOLDER / 示意 / 待补」是普通词汇，
+    // 真实回显里到处都是（grep 命中注释、git log 带 PLACEHOLDER、测试名带「示意」、
+    // 文档写着「待补充」）。这些都不是发件人在自述「我没跑」。
+    // 现在拆成强自述词（位置无关）+ 弱词（必须落在自述语境：带指示/第一人称，或整行几乎只有该词）。
+    handoffSent.length = 0;
+    const lookalike = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '真跑过，但输出里天然含占位类普通词汇',
+        claims: ['c1'],
+        commands: [
+          { command: 'node -v', output: 'v24.14.1' },
+          { command: 'Select-String -Pattern "占位" lib/roster.js', output: 'roster.js:110: 占位而不是实证。' },
+          { command: 'Select-String -Pattern "TODO" lib/tools.js', output: 'tools.js:1234: // TODO: 以后再说' },
+          { command: 'git log -1', output: 'a1b2c3d feat: add PLACEHOLDER handling' },
+          { command: 'node --test', output: '见示意图 fig-1.png' },
+          { command: 'Get-Content CHANGELOG.md', output: 'docs: 待补充章节 3' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：真跑回显里**天然包含**占位类普通词汇时不许误判（含 grep 命中源码注释、git log 带 PLACEHOLDER）', () => {
+      if (lookalike.placeholderCommands !== undefined) {
+        return '误判 ' + String(lookalike.placeholderCommands) + ' 条真回显为占位：'
+          + JSON.stringify(lookalike.diagnostics);
+      }
+      return true;
+    });
+    // 反向：弱词**在自述语境里**必须仍然能认出来（别为了防误判把功能做没了）。
+    handoffSent.length = 0;
+    const selfNarrated = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '占位位于自述语境',
+        claims: ['c1'],
+        commands: [
+          { command: 'node a.mjs', output: '这条是占位，我没有真跑' },
+          { command: 'node b.mjs', output: '（占位）' },
+          { command: 'node c.mjs', output: 'TODO' },
+          { command: 'node d.mjs', output: '下面是示例输出：hello' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：弱词落在自述语境里（「这条是占位」「（占位）」「整行只有 TODO」）仍必须判占位', () => {
+      if (selfNarrated.placeholderCommands !== 4) {
+        return 'placeholderCommands=' + String(selfNarrated.placeholderCommands) + '，期望 4（防误判不能把功能做没了）';
+      }
       return true;
     });
   })();
