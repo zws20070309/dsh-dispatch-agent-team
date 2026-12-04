@@ -1149,6 +1149,41 @@ function functionBodyOf(source, needle) {
       'withNote 不许在 noteChanged 为假时整体短路 —— 那会把僵尸提示一起吞掉（它必须不受去重限制）');
   });
 
+  await check('所有固定前缀常量都必须真的出现在对应提示的开头（去重靠 startsWith）', () => {
+    // 2026-12-04 第十三轮深挖的副产品：把「前缀与正文打架」这一类错误变成常驻闸门。
+    // 事故形态：三档共用「部分队员没有 model 字段：」前缀，而「全员都没有」那档正文写
+    // 「当前 12 名队员**全部**还没有」—— 同一句话两个互斥判断，躺了整整一轮才被时间线比对抓出来。
+    // 根因是**前缀与正文分居两处**：改正文的人不会回头看前缀。
+    // 闸门判据：每个 *_PREFIX 常量都必须真的是对应提示的开头（否则 attachToLead 的去重失效）。
+    const cases = [
+      ['ORPHAN_OWNER_PREFIX', () => roster.orphanOwnerNote(
+        [{ id: 't1', revision: 1, status: 'in_progress', ownerName: 'dead-one', ready: false }],
+        new Set(['dead-one']))],
+      ['MODEL_UNOBSERVED_PREFIX', () => roster.modelCoverageNote(
+        [{ role: 'lead' }, { role: 'teammate' }, { role: 'teammate', model: 'x' }])],
+      ['STILL_WORKING_PREFIX', () => roster.stillWorkingNote(
+        [{ id: 'a', name: 'builder', role: 'teammate', status: 'running' }],
+        new Map([['a', 42000]]))],
+    ];
+    for (const [prefixName, fn] of cases) {
+      const prefix = roster[prefixName];
+      assert.equal(typeof prefix, 'string', prefixName + ' 不是字符串常量');
+      let out;
+      try { out = fn(); } catch (error) { assert.fail(prefixName + ' 的提示函数抛错：' + error.message); }
+      assert.equal(typeof out, 'string', prefixName + ' 的提示函数没返回字符串');
+      assert.ok(out.startsWith(prefix), prefixName + ' 没出现在提示开头 —— 去重（startsWith）会失效，同一条会被反复念：' + out.slice(0, 80));
+    }
+    // 反向：三个前缀必须互不相同（否则去重会互相吞掉）。
+    const values = cases.map(([n]) => roster[n]);
+    assert.equal(new Set(values).size, values.length, '有两个前缀常量取值相同，去重会互相吞：' + JSON.stringify(values));
+    // ② 前缀的**字面值**也必须钉住：上面那条只验「正文以常量开头」，而正文是用同一个
+    // 常量拼出来的 —— 改常量会同步改正文，startsWith 永远成立，那条断言抓不到。
+    // 真机事故形态：把「仍在活动」改成别的词，去重仍有效但**前端/日志按固定前缀识别**会失效
+    // （lib/client.js 与 session-probe 都按这些字面量匹配）。所以字面量本身要钉住。
+    assert.equal(roster.STILL_WORKING_PREFIX, '仍在活动 ', 'STILL_WORKING_PREFIX 的字面值被改了（前端/探针按它识别）');
+    assert.equal(roster.ORPHAN_OWNER_PREFIX, '僵尸任务 ', 'ORPHAN_OWNER_PREFIX 的字面值被改了');
+    assert.equal(roster.MODEL_UNOBSERVED_PREFIX, 'model 字段没有记录：', 'MODEL_UNOBSERVED_PREFIX 的字面值被改了');
+  });
   await check('modelCoverageNote：单人档不许说「1 名队员全部」（病句，真机第十二轮）', () => {
     // 真机形状（session-0c11603e 第十二轮，builder-10 的 list_agents 返回）：
     //   13 行 = 1 个 lead + 12 个 teammate，其中只有 builder-10 带 model。
