@@ -4573,6 +4573,82 @@ function functionBodyOf(source, needle) {
     // F：只 unknown 时 missingLogs 必须缺席（两个计数互相独立）
     assert.deepEqual(counts(mk([{ path: 'a/x.log' }, { path: 'a/y.log' }])), { missing: 0, unknown: 2 }, 'F 组：只 unknown');
   });
+  await check('report_result：nextAction 与 diagnostics 不许重复同一条（真机第九轮 builder-7 取证）', () => {
+    // 真机事实（session-0c11603e 第九轮，seq=1963 的原始返回值）：
+    //   diagnostics: ["报告已投递给 Lead，但你 claim 的 task-8（当前 revision 2） 还挂在 in_progress：…"]
+    //   nextAction:  "报告已投递给 Lead，但你 claim 的 task-8（当前 revision 2） 还挂在 in_progress：…"
+    // 两者**逐字完全相同**（各 140 字符）—— 同一条「你还欠一次 team_task_update」
+    // 在一份返回值里出现两次：纯重复 140 字符，而且会让模型以为是两件事。
+    // 语义上它们本来就该分家：diagnostics = 附注，nextAction = 必须做的动作。
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'tools.js'), 'utf8');
+    // 结构判据：followUps 只许进 nextAction，不许再 push 进 diagnostics。
+    assert.ok(!/for \(const note of followUps\) diagnostics\.push\(note\)/u.test(src),
+      'followUps 又被塞进 diagnostics 了 —— 那会和 nextAction 重复同一条（真机 140 字符纯重复）');
+    assert.ok(/nextAction: followUps\.join/u.test(src), 'nextAction 仍是 followUps 的出口（别把必须做的动作弄丢）');
+    // 行为判据：真跑一次带欠账的报告，确认两者不重叠。
+    return (async () => {
+      const tools = await load('tools.js');
+      const rows = [
+        { id: 'lead-1', name: 'lead', role: 'lead', status: 'running', diagnostics: [] },
+        { id: 'b1', name: 'builder', role: 'teammate', status: 'running', diagnostics: [] },
+      ];
+      const tasks = [{ id: 'task-9', revision: 2, subject: 's', description: 'd', status: 'in_progress', ownerName: 'builder', ready: false }];
+      const agentTeams = {
+        listMembers: () => rows,
+        listTasks: () => tasks,
+        sendMessage: () => ({ ok: true, messageId: 'm1', status: 'accepted' }),
+        // callerName 走 namesOf(agent).self（与任务视图 ownerName 同一套口径）。
+        // ⚠️ subagentsOf() 只从 agentTeams.ctx 取 subagents —— 不给 ctx，namesOf 根本到不了，
+        // callerName 会退化成裸 id，与 ownerName 永不相等，欠账永远判不出来（夹具第一版就栽在这）。
+        ctx: {
+          get: (name) => (name === 'subagents' ? {
+            rootOf: (agent) => (agent?.id === 'lead-1' ? agent : { id: 'lead-1' }),
+            namesOf: () => ({ self: 'builder', parent: 'lead' }),
+          } : undefined),
+        },
+      };
+      const runtime = {
+        loadConfig: async () => {},
+        recordReport: () => ({ ok: true }),
+        markReportDelivered: () => {},
+      };
+      const tool = tools.teamToolDefinitions({ runtime, agentTeams, include: [roster.REPORT_TOOL_NAME] })
+        .find((d) => d.name === roster.REPORT_TOOL_NAME);
+      const result = await tool.execute({
+        status: 'completed', summary: 's', evidence: ['e'], acceptance: 'ran it', unresolved: [], changed_files: [],
+      }, { agent: { id: 'b1' } });
+      const notes = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+      if (typeof result.nextAction !== 'string' || result.nextAction === '') {
+        return '欠账时 nextAction 必须给出（那是必须做的动作）：' + JSON.stringify(result);
+      }
+      if (notes.includes(result.nextAction)) {
+        return 'nextAction 与某条 diagnostics 逐字相同（同一条被念两遍）：' + JSON.stringify(result.nextAction.slice(0, 60));
+      }
+      return true;
+    })();
+  });
+
+  await check('handoff_evidence：cwd 带首尾空白必须先 trim 再判绝对（真机第九轮 builder-5 点出）', () => {
+    // builder-5 的原话：「若未经 trim 直接判，isAbs('  D:/  ')=false 会误判 unknown」。
+    // 当前实现是先 cwd.trim() 再 isAbsolutePath —— 这条闸门钉住这个顺序不许漂。
+    const mk = (logs) => handoffTools.validateHandoff({
+      summary: 's', claims: ['c'],
+      commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+      logs,
+    });
+    const abs = process.cwd().replace(/\\/gu, '/');
+    // 带空白 / tab / 换行的绝对 cwd 都必须被当成绝对路径（判 missing 而不是 unknown）。
+    for (const padded of ['  ' + abs + '  ', '\t' + abs + '\n', ' ' + abs]) {
+      const v = mk([{ path: 'no-such-xyz.log', cwd: padded }]);
+      assert.equal(v.logs[0].exists, 'missing', '带空白的绝对 cwd 必须先 trim 再判（判 unknown 说明顺序错了）：' + JSON.stringify(padded));
+    }
+    // 盘符相对根 / 裸盘符仍是相对（不许被 trim 或别的分支误判成绝对）。
+    for (const rel of ['C:foo', 'D:']) {
+      const v = mk([{ path: 'real.log', cwd: rel }]);
+      assert.equal(v.logs[0].exists, 'unknown', '盘符相对根必须判 unknown：' + rel);
+      assert.equal(v.logs[0].basis, 'relative-cwd', 'basis 必须是 relative-cwd：' + rel);
+    }
+  });
   await check('placeholderMarker：三档结构判据 —— 真回显零误判优先于漏判（2026-12-04 两轮真机）', () => {
     // 依据（两轮 session-0c11603e，全部真实载荷重放）：
     // 第一版纯子串匹配 → Lead 发真回显包时报 placeholderCommands 2/3（误判）。

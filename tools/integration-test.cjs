@@ -4452,15 +4452,20 @@ async function main() {
     closureBoard = openBoard();
     closureBoard[0] = Object.assign({}, closureBoard[0], { status: 'in_progress', ownerName: 'scout', revision: 2 });
     const ownCompleted = await closureReport.execute(argsOf({ status: 'completed' }), { agent: scoutAgent, signal: execSignal() });
-    check('report_result：completed 而自己 claim 的条目还挂在 in_progress -> diagnostics 点名条目 + complete + 当前 revision', () => {
-      const note = (ownCompleted.diagnostics ?? []).find((item) => item.includes('task-1'));
-      if (note === undefined) return '没有点名 task-1：' + JSON.stringify(ownCompleted.diagnostics);
+    // 2026-12-04 第九轮：这条内容**只走 nextAction**，不再同时进 diagnostics
+    // （真机 seq=1963 取证：两处逐字相同，各 140 字符，纯重复且会让模型以为是两件事）。
+    check('report_result：completed 而自己 claim 的条目还挂在 in_progress -> nextAction 点名条目 + complete + 当前 revision', () => {
+      const note = typeof ownCompleted.nextAction === 'string' ? ownCompleted.nextAction : '';
+      if (note === '') return '没有给 nextAction（那是必须做的动作）：' + JSON.stringify(ownCompleted);
+      if (!note.includes('task-1')) return '没有点名 task-1：' + note;
       if (!note.includes('complete')) return '没指 complete：' + note;
       if (!note.includes('2')) return '没给 CAS 要用的当前 revision：' + note;
+      // 反向：同一条不许再出现在 diagnostics 里（那正是第九轮修掉的重复）。
+      if ((ownCompleted.diagnostics ?? []).includes(note)) return 'nextAction 与 diagnostics 重复同一条：' + note.slice(0, 80);
       return true;
     });
     check('report_result：只点自己名下那条（task-2/3/4 与本次报告无关，不许混进来）', () => {
-      const notes = (ownCompleted.diagnostics ?? []).join(' ');
+      const notes = [String(ownCompleted.nextAction ?? ''), ...(ownCompleted.diagnostics ?? [])].join(' ');
       for (const other of ['task-2', 'task-3', 'task-4']) if (notes.includes(other)) return '串了：' + notes;
       return true;
     });
@@ -4470,9 +4475,9 @@ async function main() {
       { status: 'blocked', summary: '卡在契约上', evidence: [], acceptance: '未跑', unresolved: ['需要 Lead 定 §3.1'], changed_files: [] },
       { agent: scoutAgent, signal: execSignal() },
     );
-    check('report_result：blocked / needs_decision -> 指路 release（条目不该被占着）', () => {
-      const note = (ownBlocked.diagnostics ?? []).find((item) => item.includes('task-1'));
-      if (note === undefined || !note.includes('release')) return JSON.stringify(ownBlocked.diagnostics);
+    check('report_result：blocked / needs_decision -> nextAction 指路 release（条目不该被占着）', () => {
+      const note = String(ownBlocked.nextAction ?? '');
+      if (note === '' || !note.includes('task-1') || !note.includes('release')) return JSON.stringify({ nextAction: note, diagnostics: ownBlocked.diagnostics });
       return true;
     });
 
