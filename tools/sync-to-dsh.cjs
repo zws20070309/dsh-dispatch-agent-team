@@ -95,6 +95,8 @@ const FILES = [
   'lib/ops-adapter.js',
   'lib/member-rows.js',
   'lib/team-api.js',
+  // 2026-12-04：决策台账模块（少了它，工作区改动永远同步不到 DSH 加载的那份）。
+  'lib/audit.js',
   'lib/skills.js',
   'assets/verify/SKILL.md',
   'lib/frozen-guard.js',

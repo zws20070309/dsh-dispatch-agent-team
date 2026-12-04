@@ -286,7 +286,7 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 > 每个队员省 8~19 字符（scout 8、frontier-auditor 19，平均 12），12 个角色合计 143 字符。
 > 这是**补完一次迁移**，不是新方向：勘误表 §0.1 第 11 条记着「identity prefix 照抄官方英文」
 > 早被整体替换成中文 `teammateBrief`，那个 ` / labelEn` 尾巴是那次留下的化石。
-> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:2974`），字段契约见 §1 的 ROLES 行；
+> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:2984`），字段契约见 §1 的 ROLES 行；
 > 删的只是「进模型读的那半」。
 > selftest 有一条专项闸门钉住「简报里不许出现任何 labelEn」并同时兜住角色区分
 > （12 份简报必须互不相同 + 中文 label 不许重名），删错一侧会当场红。
@@ -352,6 +352,13 @@ export function setStatusRefresh(fn);      // 注入「重算并写状态文件�
 export function installKeepalive(ctx);     // 挂 llm/stream 瀑布（缓存保活 + 统计）；幂等
 export function keepaliveStats();          // -> 保活/缓存命中统计快照（插件页与状态文件都读它）
 export function recentReports();           // -> {items[], dropped, cap}；items 是最近的队员报告（浅拷贝）
+// 2026-12-04 新增（append-only 决策台账，从 dsh-leader 的 lib/audit.js 借来的手法）：
+export function recordAudit(event, fields); // 从别的模块记一条决策台账；永不抛（旁路观测）。
+                                           // event 必须在 lib/audit.js 的 AUDIT_EVENTS 白名单里；
+                                           // fields 只放短标量 —— 台账**不记正文**是硬纪律。
+export function auditStatus();             // -> {path, fileName, writeFailures}；写失败计数要暴露，
+                                           //    否则「台账写不进去」这件事会静默（对方的同款教训）。
+export function readAudit(limit);           // -> 最近 limit 条决策（新的在后）；文件不存在返回 []
                                             //    dropped = 被记录上限挤掉的条数（面板要如实说「另有 N 条未展示」）
 export function recordReport(name, report);// 记一条队员报告：report_result 的落账口；**返回记录对象**（供下面那条补写）
 export function markReportDelivered(entry, delivered);

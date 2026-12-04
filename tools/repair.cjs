@@ -224,6 +224,9 @@ const PACKAGE_FILES = [
   'lib/ops-adapter.js',
   'lib/member-rows.js',
   'lib/team-api.js',
+  // 2026-12-04：append-only 决策台账（从 dsh-leader 借来的工程手法）。
+  // 少了它 → 体检不报缺件，而运行时【决策台账】会静默停摆（auditLog() 建不出来就返回 null）。
+  'lib/audit.js',
   // P1-C（2026-11-28）：插件自带的 verify 技能 —— 模块 + 正文都要随包走，
   // 少任何一个，技能在安装副本里会静默消失（宿主读不到 SKILL.md 就把它从目录里剔除）。
   'lib/skills.js',

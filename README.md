@@ -372,6 +372,21 @@ Lead 自己复核关键结论后给你最终答案
 队员看到的是另一份子集：没有 `spawn_teammate` / `interrupt_agent`（只有 Lead 能创建或打断），
 多一个 `report_result`（交付报告）与 `ask_lead`（中途向 Lead 提问），也没有目标与子代理工具。
 
+### 决策台账（`dispatch-agent-team-audit.jsonl`）
+
+内存里的诊断是**环形缓冲**（50 条，溢出即丢），状态文件是**全量重写**（只反映此刻）。
+所以「三小时前那次派活为什么被拒」事后拿不到 —— 这是真机排查里最痛的一条。
+
+现在多了一份 **append-only** 台账，落在 `<DSH_HOME>/dispatch-agent-team-audit.jsonl`：
+
+| 项 | 值 |
+|---|---|
+| 内容 | **只记决策点**：`dispatch-denied` / `config-conflict` / `config-saved` / `frozen-denied` / `task-denied` / `diagnostic` / `team-enabled` / `spawn-rejected` |
+| 不记什么 | **不记正文**（长字符串截到 400 字符）、**不记 notes**（40+ 处高频，只会把决策点淹掉） |
+| 轮转 | 5 MB × 3 份（当前 + `file.1` / `file.2`） |
+| 写失败 | 只累加计数、**不抛、不递归**；计数进状态文件的 `audit.writeFailures`（写不进去必须看得见） |
+| 目录 | **显式 `DSH_HOME` 优先**，否则 <DSH 主目录>（否则跑测试会在真实主目录留台账） |
+
 ### 队员之间可以直接互发消息（`handoff_evidence`）
 
 `list_agents` 给的是**全树名单**（Lead 与队员看到的是同一份），所以落地的队员可以直接把活交给

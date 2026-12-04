@@ -163,6 +163,85 @@ async function main() {
     process.exit(2);
   }
 
+  // ── CSS 不许碰全局选择器（2026-12-04，从 dsh-leader 借来的「把承诺写成门」）──────────
+  // 我方**事实上**已经做到了：`grep ':root'` → 0 命中，所有选择器都用 `.dat-` 前缀。
+  // 但那只是「现在没写」，不是「不许写」—— 未来谁加一条 `:root{--x:…}` 或裸 `body{}`，
+  // 就会污染整个 DSH GUI（那是别人的页面，不是我们的）。对方的 client.js 文件头
+  // 把这条写成承诺（"never touches :root"）；承诺写在文档里会漂，写成门就漂不了。
+  // 判据只看 `const CSS =` 那一整段，不去扫全文件：注释里出现 ":root" 是允许的（解释为什么不用它）。
+  {
+    const source = require('node:fs').readFileSync(CLIENT, 'utf8');
+    const at = source.indexOf('const CSS =');
+    // CSS 常量到 `function ensureCss` 之间就是它的全部内容（ensureCss 是紧接着的那个函数）。
+    const end = source.indexOf('function ensureCss', at);
+    // 起点要跳过 `const CSS =` 这一行本身（否则开头的 "const CSS =" 会被当成一个选择器）。
+    const bodyStart = at < 0 ? -1 : source.indexOf('\n', at);
+    const css = bodyStart < 0 ? '' : source.slice(bodyStart, end > bodyStart ? end : bodyStart + 60000);
+    check('浏览器半：CSS 常量里不许出现全局选择器（:root / body / html / *）', () => {
+      if (at < 0) return '找不到 const CSS =（选择器改结构了？）';
+      if (css === '') return 'CSS 常量片段是空的（切片判据漂了？）';
+      // 只判「选择器位置」的出现，不判注释：注释里写 `:root` 是在解释为什么不用它。
+      const offenders = [];
+      for (const pattern of [/:root\s*\{/u, /(^|[},]\s*)body\s*\{/u, /(^|[},]\s*)html\s*\{/u, /(^|[},]\s*)\*\s*\{/u]) {
+        const hit = pattern.exec(css);
+        if (hit !== null) offenders.push(hit[0].trim().slice(0, 24));
+      }
+      if (offenders.length > 0) {
+        return `CSS 里出现了全局选择器：${offenders.join(' | ')} —— 那会污染整个 DSH GUI（不是我们的页面）。改用 .dat- 前缀`;
+      }
+      return true;
+    });
+    check('浏览器半：CSS 常量里的选择器都带 .dat- 前缀（样式不外溢）', () => {
+      if (css === '') return 'CSS 常量片段是空的';
+      // ⚠️ 判据必须落在**字符串字面量内部**：CSS 常量是 'a' + 'b' + 'c' 拼出来的，
+      // 直接对整段源码做「} ... {」匹配会把 '''.dat-wrap | ''' +' 这种拼接碎片当成选择器
+      // （第一版就这么假红过）。所以先把所有字符串字面量取出来拼成一份**纯 CSS 文本**。
+      // ⚠️ 必须先剥掉注释行：注释里也有字符串字面量（例如解释 dasharray 的 `'9 91'`），
+      // 把它拼进 CSS 文本会被当成选择器，于是这条门假红（2026-12-04 就这么红过一次）。
+      const cssNoComments = css
+        .split('\n')
+        .filter((line) => !/^\s*\//u.test(line))
+        .join('\n');
+      const literals = [...cssNoComments.matchAll(/'((?:\\.|[^'\\])*)'/gu)].map((m) => m[1]);
+      if (literals.length === 0) return 'CSS 常量里一个字符串字面量都没抽到（写法改结构了？）';
+      // 把转义换行还原成真换行，再拼起来当 CSS 读。
+      const plain = literals.join('').replace(/\\n/gu, '\n');
+      // ⚠️ at-rule（@keyframes / @media）内部的选择器不算「泄漏」：它们的命名空间由 at-rule
+      // 自己限定（关键帧名不参与全局类名选择），而且里面的 0%/to/from 不是选择器。
+      // 所以先把 at-rule 整块剥掉，再看剩下的顶层规则。
+      let depth0 = plain;
+      for (let pass = 0; pass < 8; pass += 1) {
+        const before = depth0;
+        // 剥掉「@xxx ... { 平衡括号 }」
+        depth0 = depth0.replace(/@[A-Za-z-]+[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/gu, '');
+        if (depth0 === before) break;
+      }
+      const selectors = [...depth0.matchAll(/(?:^|\})\s*([^{}@;]+?)\s*\{/gu)]
+        .map((m) => m[1].trim())
+        .filter((s) => s !== '')
+        .flatMap((raw) => raw.split(',').map((one) => one.trim()))
+        .filter((sel) => sel !== '' && !/^(\d+%|to|from)$/iu.test(sel));
+      if (selectors.length === 0) return '一个选择器都没抽到（判据漂了？）';
+      const leaked = selectors.filter((sel) => {
+        // ── 两个**合法例外**（都不改变「样式不外溢」这个目的）──────────────────
+        // ① `.dat-ws[...]`：我们自己容器上的属性锚点，天然是作用域内的。
+        // ② `body[data-ds-dark-theme] .dat-ws`：宿主把主题属性挂在 body 上，要按主题覆盖变量
+        //    就必须从 body 起链 —— 但**它最终命中的仍是我们自己的 .dat-ws**（不是给 body 上样式）。
+        //    判据因此写成「首个复合段的末尾是 .dat- 锚点」而不是「首段是 .dat-」。
+        if (/^body\[[^\]]*\][\s>]+[.\[#:]/u.test(sel)) {
+          return !/\.dat-[A-Za-z0-9_-]/u.test(sel);
+        }
+        const first = sel.split(/[\s>+~]/u)[0].trim();
+        // 复合选择器（.dat-x .child / .dat-x:hover）只要首段是 .dat- 就算通过。
+        return !/^\.dat-[A-Za-z0-9_-]/u.test(first);
+      });
+      if (leaked.length > 0) {
+        return `这些选择器没有 .dat- 前缀：${leaked.slice(0, 5).join(' | ')}`;
+      }
+      return true;
+    });
+  }
+
   // ── 共享的宿主回执替身 ────────────────────────────────────────────────────
   const ROLES = [
     { id: 'researcher', label: '外部调研', labelEn: 'Researcher', mission: '查仓库之外的事实' },

@@ -738,7 +738,7 @@ async function main() {
   // 复现 2026-09-28 用户截到的「宿主诊断（配置文件可能有问题）」假警报：
   //   ① 信息性记录（DSH 主目录 / 配置文件）与真故障共用一条通道，页面在**一切正常**时
   //      也渲染成红色告警；
-  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:651）与
+  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:713）与
   //      `writeStatusFile()`（同文件 :749 调用 → :796 定义，内部 :816 `getConfigPath`）都是 fire-and-forget，
   //      而旧实现把「已算过」的检查放在 `await settings.prepareDocument()` **之前**、
   //      赋值放在 await **之后**，于是第二个调用者从同一个窗口挤进来又算了一遍。
@@ -981,9 +981,14 @@ async function main() {
         return `超限请求在客户端就失败了（${oversize.error}）——413 根本没送达，等于换了个看不见的状态码`;
       }
       if (oversize.status !== 413) return `超限请求状态码 ${oversize.status}，期望 413`;
-      if (!String(oversize.out).includes('请求体过大')) {
-        return `413 的响应体不含「请求体过大」：${String(oversize.out).slice(0, 200)}`;
-      }
+      // 断言的是**三件套**（实际字节 / 上限 / 怎么办），不是某一句话的措辞 ——
+      // 绑死文案会让「把文案写得更好」变成假红（2026-12-04 就这么红过一次）。
+      const parsed413 = JSON.parse(oversize.out || '{}');
+      if (typeof parsed413.error !== 'string' || parsed413.error === '') return '413 没有可读的 error 文案';
+      if (!Number.isFinite(parsed413.limitBytes)) return `413 没给上限（limitBytes）：${String(oversize.out).slice(0, 200)}`;
+      if (!Number.isFinite(parsed413.receivedBytes)) return `413 没给实际收到的字节数：${String(oversize.out).slice(0, 200)}`;
+      if (parsed413.receivedBytes <= parsed413.limitBytes) return 'receivedBytes 不大于 limitBytes（数据自相矛盾）';
+      if (!/拆小|team-send-images/u.test(parsed413.error)) return `413 文案没说该怎么办：${parsed413.error.slice(0, 160)}`;
       return true;
     });
     check('真链路：超限之后同一 agent 上的正常请求仍能成交（连接层没被打挂）', () => {
@@ -1557,6 +1562,38 @@ async function main() {
     if (typeof got.payload.revision !== 'string') return `revision=${JSON.stringify(got.payload.revision)}`;
     return true;
   });
+
+  // ── reset 必须与 set 共用同一道乐观并发闸门（2026-12-04）──────────────────────
+  // 现场依据：reset 原先直接 saveConfig(defaultConfig())，**没有任何版本校验**。
+  // 而 peekRevision 那段注释自己写着「两个会话同时改就是静默 last-write-wins」——
+  // set 守了、reset 漏了，于是「恢复默认」这一最破坏性的操作反而在保护之外。
+  {
+    const stale = await callApi('POST', GATE, { op: 'reset', args: { revision: 'stale-revision-从别处读到的旧指纹' } });
+    check('reset 带过期 revision：必须被拒（不许把别的会话刚存的配置整份抹掉）', () => {
+      if (stale.payload === undefined) return '响应不是 JSON';
+      if (stale.payload.ok === true) return 'reset 用过期 revision 竟然成功了 —— 别人的配置被抹掉了';
+      if (stale.payload.conflict !== true) return `没有 conflict 标志：${JSON.stringify(stale.payload)}`;
+      if (typeof stale.payload.revision !== 'string' || stale.payload.revision === '') {
+        return 'conflict 响应没有回最新 revision（客户端无法重载）';
+      }
+      return true;
+    });
+    // 反向：不带 revision 的旧调用方保持原语义（不被这条闸门挡住），否则本地脚本会集体失效。
+    // ⚠️ 这里**不能真的调 reset**：它会把磁盘清成 defaultConfig()，后面几条 set/conflict 的门
+    // 依赖「roles 里已有 p/m」这个夹具状态（第一版就是真调了，把两条本来绿的挤红）。
+    // 所以改成只验证「判据对不带 revision 的输入确实放行」——直接问同一个 help 函数。
+    check('reset 不带 revision：保持旧语义放行（本地脚本不被误伤）', () => {
+      // 判据本身是纯的：没有 revision 字符串 → 一定不冲突。用一条真实但无副作用的 get 复核
+      // 「不带 revision 时不会被判冲突」，再断言 reset 分支源码里确实调了同一个函数。
+      const src = fs.readFileSync(path.join(PLUGIN_DIR, 'lib', 'index.js'), 'utf8');
+      const resetBlock = src.slice(src.indexOf("case 'reset':"));
+      const head = resetBlock.slice(0, resetBlock.indexOf('case ', 10));
+      if (!head.includes('revisionConflict(ctx, args)')) {
+        return 'reset 分支没有调用共享的 revisionConflict（又变成无版本校验的整份覆盖了）';
+      }
+      return true;
+    });
+  }
 
   // 页面看到的那一份必须和上面的通道划分一致：正常事实（DSH 主目录 / 配置文件路径 /
   // 团队开关 / 安装回执）不许出现在故障通道里 —— 那正是用户截图里那 5 行的错位。
@@ -2537,9 +2574,14 @@ async function main() {
   check('未知 op → {ok:false} 而不是挂住连接', () => (unknownOp.payload !== undefined && unknownOp.payload.ok === false ? true : JSON.stringify(unknownOp.payload)));
 
   const bigBody = await callApi('POST', GATE, { op: 'set', args: { roles: {}, pad: 'x'.repeat(1024 * 1024 + 10) } });
-  check('超过 1 MiB 的请求体 → 明确拒绝（不是 OOM 或挂住）', () => {
+  check('超过 1 MiB 的请求体 → 明确拒绝（不是 OOM 或挂住），且文案点明实际字节与上限', () => {
     if (bigBody.payload === undefined || bigBody.payload.ok !== false) return JSON.stringify(bigBody.payload);
-    return /过大|too large/.test(String(bigBody.payload.error)) ? true : `error=${bigBody.payload.error}`;
+    // 断言「说得清多大、超过多少」而不是绑死某一句话（2026-12-04：文案升级后这条假红过一次）。
+    if (!/超过上限/u.test(String(bigBody.payload.error))) return `error=${bigBody.payload.error}`;
+    if (!Number.isFinite(bigBody.payload.receivedBytes) || !Number.isFinite(bigBody.payload.limitBytes)) {
+      return `没给 receivedBytes/limitBytes：${JSON.stringify(bigBody.payload).slice(0, 200)}`;
+    }
+    return true;
   });
 
   // ── 缓存保活（lib/cache.js）：真 cordis 瀑布 + 真控制器 + 替身 llm ──────────

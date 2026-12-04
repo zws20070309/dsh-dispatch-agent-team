@@ -23,7 +23,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync, existsSync, readdirSync } = require('node:fs');
+const { readFileSync, existsSync, readdirSync, mkdtempSync, appendFileSync, writeFileSync, rmSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -643,7 +643,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:2974）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:2984）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -2702,8 +2702,13 @@ function functionBodyOf(source, needle) {
     // 所以角标 flex:none、名字 flex:1 1 auto 且带 min-width 下限。
     // 这条闸门就是钉住那个方向 —— 反过来写（角标可缩）在 e2e 里实测过，工具名会整个丢掉。
     const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
-    const nmAt = src.indexOf("'.ws-node .nm{");
-    assert.ok(nmAt >= 0, '找不到 .ws-node .nm 的样式规则');
+    // 2026-12-04：CSS 选择器统一加了 .dat-ws 作用域前缀（防样式外溢），所以这里不能在源码里
+    // 找 `'.ws-node .nm{` 这个**精确串** —— 得容忍前面有作用域前缀。用正则找「以该选择器结尾、
+    // 紧跟 {」的那一处，再把规则正文切出来。
+    // 容忍任意数量的作用域前缀段（.dat-ws / .dat-panel …），最后必须是 .ws-node .nm
+    const nmMatch = /'(?:[.\w-]+\s+)*\.ws-node \.nm\{/u.exec(src);
+    assert.ok(nmMatch !== null, '找不到 .ws-node .nm 的样式规则（选择器加了作用域前缀后这条判据要跟着改）');
+    const nmAt = nmMatch.index;
     const nmRule = src.slice(nmAt, src.indexOf("' +", nmAt) + 600);
     assert.ok(nmRule.includes('min-width:44px'), '.nm 没有 min-width 下限（长名字会被角标挤成一个省略号）');
     // ⚠️ 必须正向核「就是 flex:1 1 auto」而不是只 includes：变异测试暴露过 ——
@@ -2712,8 +2717,9 @@ function functionBodyOf(source, needle) {
     const nmFlex = /flex:([^;}']+)/.exec(nmRule.slice(nmRule.indexOf('min-width:44px')));
     assert.ok(nmFlex !== null && nmFlex[1].trim() === '1 1 auto',
       '.nm 的 flex 不是 1 1 auto（拿到 ' + (nmFlex === null ? 'null' : nmFlex[1]) + '）——名字不会主动让位，会把角标挤出卡片');
-    const actAt = src.indexOf("'.ws-act{");
-    assert.ok(actAt >= 0, '找不到 .ws-act 的样式规则');
+    const actMatch = /'(?:[.\w-]+\s+)*\.ws-act\{/u.exec(src);
+    assert.ok(actMatch !== null, '找不到 .ws-act 的样式规则（选择器加了作用域前缀后这条判据要跟着改）');
+    const actAt = actMatch.index;
     const actRule = src.slice(actAt, actAt + 300);
     assert.ok(actRule.includes('flex:none'), '.ws-act 不是 flex:none（角标会被压窄，工具名整个丢掉）');
     assert.ok(actRule.includes('max-width:106px'), '.ws-act 没有宽度上限（超长工具名会把名字挤没）');
@@ -4177,6 +4183,115 @@ function functionBodyOf(source, needle) {
   // （:1007 的源码字符串，用于静态扫描）。直接写 handoffTools.validateHandoff 会去调字符串的属性，
   // 抛的是 TypeError 而不是断言失败 —— 第一版就这么假红四条。
   const handoffTools = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'tools.js')).href);
+
+  // ── append-only 决策台账（lib/audit.js，2026-12-04）───────────────────────────
+  // 这条是本次深挖最痛的根因：我方此前只有 50 条环形缓冲，开团一轮就刷掉，
+  // 于是「三小时前那次派活为什么被拒」事后拿不到。台账补的就是这个。
+  const auditMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'audit.js')).href);
+
+  await check('决策台账：append-only 追加、readAll 读回、坏行跳过（不因一行烂掉整份）', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dat-audit-'));
+    try {
+      const log = auditMod.createAuditLog({ dir, now: () => 1796373564834 });
+      if (log.append('diagnostic', { message: '坏了' }) !== true) return '第一条就没写进去';
+      log.append('config-conflict', { expected: 'a', actual: 'b' });
+      // 人为塞一行坏数据：readAll 必须跳过它而不是整份失败。
+      appendFileSync(log.filePath, '{ 这不是 JSON\n', 'utf8');
+      log.append('frozen-denied', { role: 'builder-2', path: 'tests/x.test.mjs' });
+      const all = log.readAll();
+      if (all.length !== 3) return `读回 ${all.length} 条，期望 3（坏行应当被跳过）`;
+      if (all[0].event !== 'diagnostic') return '顺序错了（append-only 应当是写入顺序）';
+      if (all[0].ts !== new Date(1796373564834).toISOString()) return 'ts 没用注入时钟：' + all[0].ts;
+      return true;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('决策台账：显式 DSH_HOME 优先（否则跑测试会在用户真实目录留台账）', () => {
+    // 现场：2026-12-04 的探针把 DSH_HOME 设成临时目录，台账却写进了 C:\Users\ZWS\.dsh\。
+    // 根因是 locateDshHome 的「<candidate>/profiles 存在」启发式排在显式环境变量之前生效。
+    // 对配置文件那条路径是既有行为（不动），但台账是旁路观测，必须尊重显式说的位置。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const start = src.indexOf('function auditLog()');
+    if (start < 0) return '找不到 auditLog()';
+    const body = src.slice(start, start + 1600);
+    if (!body.includes('process.env.DSH_HOME')) return 'auditLog 没有读 DSH_HOME（会写进真实主目录）';
+    if (!/envHome !== '' \? path\.resolve\(envHome\) : state\.home/.test(body)) {
+      return 'auditLog 的目录选择不是「显式 DSH_HOME 优先，否则 state.home」';
+    }
+    return true;
+  });
+
+  await check('决策台账：白名单外的事件直接丢弃（防脏数据进来），且不抛', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dat-audit-'));
+    try {
+      const log = auditMod.createAuditLog({ dir });
+      if (log.append('随便编的事件', { x: 1 }) !== false) return '白名单外的事件竟然被写进去了';
+      if (log.append(undefined, {}) !== false) return 'undefined 事件没有返回 false';
+      if (log.readAll().length !== 0) return '白名单外的调用留下了数据';
+      return true;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('决策台账：长字符串被截断（不记正文是硬纪律），短标量原样保留', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dat-audit-'));
+    try {
+      const log = auditMod.createAuditLog({ dir });
+      log.append('diagnostic', { message: 'x'.repeat(2000), attempts: 3, blocked: true, nested: { a: 1 } });
+      const row = log.readAll()[0];
+      if (row.message.length > 401) return `长字符串没截断：${row.message.length} 字符`;
+      if (!row.message.endsWith('…')) return '截断后没有省略号（看不出被截过）';
+      if (row.attempts !== 3 || row.blocked !== true) return '数字/布尔没保留';
+      if (row.nested !== undefined) return '对象被写进来了（只该收短标量）';
+      return true;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('决策台账：超过上限会轮转，且最多保留 3 份（当前 + 2 归档）', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dat-audit-'));
+    try {
+      // 上限压到极小（0.00005 MB ≈ 52 字节），写几条就一定会轮转。
+      const log = auditMod.createAuditLog({ dir, maxMB: 0.00005 });
+      for (let i = 0; i < 20; i += 1) log.append('diagnostic', { message: 'payload-' + i + '-' + 'x'.repeat(40) });
+      const files = readdirSync(dir).filter((f) => f.includes('audit'));
+      const archives = files.filter((f) => /\.\d$/.test(f));
+      if (archives.length === 0) return `没有轮转（文件：${files.join(', ')}）`;
+      if (archives.length > auditMod.AUDIT_ARCHIVE_COPIES) {
+        return `归档份数 ${archives.length} 超过 ${auditMod.AUDIT_ARCHIVE_COPIES}（无界增长）`;
+      }
+      return true;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('决策台账：写不进去时只计数、不抛、不递归（这是对方的硬纪律）', () => {
+    // 造一个「一定写不进去」的路径：把父目录指向一个**文件**（ENOTDIR）。
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dat-audit-'));
+    try {
+      const blocker = path.join(dir, 'blocker');
+      writeFileSync(blocker, 'x', 'utf8');
+      const log = auditMod.createAuditLog({ filePath: path.join(blocker, 'sub', 'audit.jsonl') });
+      const before = auditMod.auditWriteFailuresCount();
+      let threw = false;
+      try {
+        for (let i = 0; i < 3; i += 1) log.append('diagnostic', { message: 'x' });
+      } catch {
+        threw = true;
+      }
+      if (threw) return '写失败竟然抛给了调用方（旁路观测不许影响主流程）';
+      const after = auditMod.auditWriteFailuresCount();
+      if (after - before !== 3) return `失败计数 +${after - before}，期望 +3`;
+      return true;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   await check('handoff_evidence：空壳取证包必须被拒（只有一句「我干完了」不算证据）', () => {
     // 这条门的存在理由与 report_result 的「completed 必须有证据」同源（用户 2026-12-04 需求：
