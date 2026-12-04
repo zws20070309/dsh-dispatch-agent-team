@@ -1164,6 +1164,21 @@ function functionBodyOf(source, needle) {
       ['STILL_WORKING_PREFIX', () => roster.stillWorkingNote(
         [{ id: 'a', name: 'builder', role: 'teammate', status: 'running' }],
         new Map([['a', 42000]]))],
+      // 另外三个前缀原来只靠「别的断言碰巧覆盖」，不是设计出来的保护（P3，第十四轮）。
+      ['RETRY_DIAGNOSTIC_PREFIX', () => {
+        const out = roster.annotateRetriedMembers(
+          [{ id: 'b1', name: 'builder', role: 'teammate', status: 'running', diagnostics: [] }],
+          new Map([['b1', '被 429 退避过一次']]));
+        return Array.isArray(out) && out[0] && Array.isArray(out[0].diagnostics) ? out[0].diagnostics[0] : undefined;
+      }],
+      ['TURN_FAILED_DIAGNOSTIC_PREFIX', () => {
+        const out = roster.annotateFailedMembers(
+          [{ id: 'b1', name: 'builder', role: 'teammate', status: 'inactive', diagnostics: [] }],
+          new Map([['b1', { kind: 'error', message: 'boom' }]]));
+        return Array.isArray(out) && out[0] && Array.isArray(out[0].diagnostics) ? out[0].diagnostics[0] : undefined;
+      }],
+      ['BOARD_CLOSURE_PREFIX', () => roster.boardClosureNote(
+        [{ id: 't1', status: 'pending', ownerName: undefined }])],
     ];
     for (const [prefixName, fn] of cases) {
       const prefix = roster[prefixName];
@@ -1177,12 +1192,41 @@ function functionBodyOf(source, needle) {
     const values = cases.map(([n]) => roster[n]);
     assert.equal(new Set(values).size, values.length, '有两个前缀常量取值相同，去重会互相吞：' + JSON.stringify(values));
     // ② 前缀的**字面值**也必须钉住：上面那条只验「正文以常量开头」，而正文是用同一个
-    // 常量拼出来的 —— 改常量会同步改正文，startsWith 永远成立，那条断言抓不到。
-    // 真机事故形态：把「仍在活动」改成别的词，去重仍有效但**前端/日志按固定前缀识别**会失效
-    // （lib/client.js 与 session-probe 都按这些字面量匹配）。所以字面量本身要钉住。
-    assert.equal(roster.STILL_WORKING_PREFIX, '仍在活动 ', 'STILL_WORKING_PREFIX 的字面值被改了（前端/探针按它识别）');
-    assert.equal(roster.ORPHAN_OWNER_PREFIX, '僵尸任务 ', 'ORPHAN_OWNER_PREFIX 的字面值被改了');
-    assert.equal(roster.MODEL_UNOBSERVED_PREFIX, 'model 字段没有记录：', 'MODEL_UNOBSERVED_PREFIX 的字面值被改了');
+    // 常量拼出来的 —— 改常量会同步改正文，startsWith 永远成立，那条断言是循环论证。
+    //
+    // ⚠️ 后果要说准（2026-12-04 第十四轮修正）：改字面值的真实后果是**去重失效** ——
+    // attachToLead 每次按新常量 startsWith 判「这句说过没有」，而旧文案用的是旧常量，
+    // 于是同一条提示会被反复追加进 Lead 行。**不是**「前端高亮失效」：
+    // 实测 lib/client.js 与 tools/session-probe.cjs 都没有按这些字面量匹配（grep 零命中），
+    // 上一轮提交信息里那句「前端/探针按它识别」是我写错了。
+    // 之所以仍要钉字面值：它是**去重的锚**，也是排查时按文案 grep 的唯一抓手，
+    // 不该被无意识地改掉。
+    // 六个前缀的字面值全部逐个钉住（P3，第十四轮）：原来只钉了 3 个，
+    // 另外 3 个靠「别的断言碰巧覆盖」—— 那是偶然，不是设计。
+    assert.equal(roster.STILL_WORKING_PREFIX, '仍在活动 ', 'STILL_WORKING_PREFIX 的字面值被改了（去重锚点）');
+    assert.equal(roster.ORPHAN_OWNER_PREFIX, '僵尸任务 ', 'ORPHAN_OWNER_PREFIX 的字面值被改了（去重锚点）');
+    assert.equal(roster.MODEL_UNOBSERVED_PREFIX, 'model 字段没有记录：', 'MODEL_UNOBSERVED_PREFIX 的字面值被改了（去重锚点）');
+    assert.equal(roster.RETRY_DIAGNOSTIC_PREFIX, '最近一次请求被宿主自动重试：', 'RETRY_DIAGNOSTIC_PREFIX 的字面值被改了（去重锚点）');
+    assert.equal(roster.TURN_FAILED_DIAGNOSTIC_PREFIX, '最近一次 turn 以错误结束（它没有正常收尾，名下任务不会自己闭环）：', 'TURN_FAILED_DIAGNOSTIC_PREFIX 的字面值被改了（去重锚点）');
+    assert.equal(roster.BOARD_CLOSURE_PREFIX, '任务板未闭环 ', 'BOARD_CLOSURE_PREFIX 的字面值被改了（去重锚点）');
+  });
+  await check('modelCoverageNote：空白 model 与空串同档（P2，第十四轮第四次提出）', () => {
+    // 上游写进来的是 trim 过的真实模型名，所以纯空白只可能是脏数据。
+    // 把它当「有值」会让「全员都没有」这一档被静默跳过 —— 而那正是最需要解释的一档
+    // （宿主刚重启、页面上一个 model 都没有）。
+    const blankOnly = roster.modelCoverageNote([
+      { role: 'lead' },
+      { role: 'teammate', model: '   ' },
+      { role: 'teammate', model: '\t' },
+    ]);
+    assert.equal(typeof blankOnly, 'string', '全员只有空白 model 时必须走「全员都没有」那一档，不许当成全员都有：' + String(blankOnly));
+    assert.ok(blankOnly.includes('全部'), '空白 model 被当成有值了（这一档会说「全部」）：' + blankOnly.slice(0, 120));
+    // 反向：真有模型名时不许被判成空白。
+    const real = roster.modelCoverageNote([
+      { role: 'lead' },
+      { role: 'teammate', model: 'hy4flash-free' },
+    ]);
+    assert.equal(real, undefined, '全员都有 model 时不该有提示：' + String(real));
   });
   await check('modelCoverageNote：单人档不许说「1 名队员全部」（病句，真机第十二轮）', () => {
     // 真机形状（session-0c11603e 第十二轮，builder-10 的 list_agents 返回）：
