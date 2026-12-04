@@ -4239,6 +4239,43 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('决策台账：同一条诊断只落盘一次（连写 138 次真跑，不是扫源码）', async () => {
+    // 现场（2026-12-04 真机台账实测）：第一版无条件 appendAudit，于是 liveAgents 那条
+    // 「ctx.agents 不可用」在**一个会话里写了 138 次**（台账里 138x 同一行）—— 它在队员
+    // 创建热路径上被反复触发，每次 appendFileSync。这不是多记日志，是热路径磁盘 I/O。
+    // 这条门**真跑** shouldAuditDiagnostic：连写 138 次同一条，数放行了几次。
+    const rt = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'runtime.js')).href);
+    assert.equal(typeof rt.shouldAuditDiagnostic, 'function', 'shouldAuditDiagnostic 没导出（就无法验证去重行为了）');
+    const seen = new Set();
+    let allowed = 0;
+    for (let i = 0; i < 138; i += 1) {
+      if (rt.shouldAuditDiagnostic(seen, 'ctx.agents 不可用，无法给已存在的队员补装')) allowed += 1;
+    }
+    assert.equal(allowed, 1, `同一条诊断放行了 ${allowed} 次，应当只有 1 次（138 次写盘就是这么来的）`);
+    // 不同的消息必须各自放行（否则会丢掉真实的不同故障）
+    assert.equal(rt.shouldAuditDiagnostic(seen, '另一条不同的故障'), true, '不同消息被误判成重复');
+    // 容量上限：超限清空后仍能继续工作（不会因为满了就永久拒绝）
+    const tiny = new Set();
+    let passCount = 0;
+    for (let i = 0; i < 20; i += 1) {
+      if (rt.shouldAuditDiagnostic(tiny, 'msg-' + i, 5)) passCount += 1;
+    }
+    assert.ok(passCount === 20, `容量 5 时 20 条不同消息只放行了 ${passCount} 条（超限后应当清空继续）`);
+    // 非法 cap 不许变成「永远不去重」。
+    // ⚠️ 单条重复测不出这个破法（seen.has 在前面就会拦住）。真正的风险是**交替消息**：
+    // 若 cap 非法导致每轮都 clear，那么 A/B 交替写 10 轮会放行 20 次 —— 等于完全没去重。
+    const guard = new Set();
+    assert.equal(rt.shouldAuditDiagnostic(guard, 'x', 0), true);
+    assert.equal(rt.shouldAuditDiagnostic(guard, 'x', 0), false, 'cap=0 时单条重复没被拦住');
+    const alternating = new Set();
+    let altAllowed = 0;
+    for (let i = 0; i < 10; i += 1) {
+      if (rt.shouldAuditDiagnostic(alternating, 'A', 0)) altAllowed += 1;
+      if (rt.shouldAuditDiagnostic(alternating, 'B', 0)) altAllowed += 1;
+    }
+    assert.equal(altAllowed, 2, `cap=0 时交替消息放行了 ${altAllowed} 次（应为 2）；非法 cap 必须回落默认而不是每轮清空`);
+  });
+
   await check('决策台账：显式 DSH_HOME 优先（否则跑测试会在用户真实目录留台账）', () => {
     // 现场：2026-12-04 的探针把 DSH_HOME 设成临时目录，台账却写进了 C:\Users\ZWS\.dsh\。
     // 根因是 locateDshHome 的「<candidate>/profiles 存在」启发式排在显式环境变量之前生效。
