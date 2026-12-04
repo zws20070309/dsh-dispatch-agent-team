@@ -47,6 +47,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -433,7 +434,7 @@ async function main() {
   // ── 2.5) skill：队员能调，且「工具可见性 ↔ 技能目录」绑定（2026-10-07 新增）──────
   //
   // 为什么要有这一组：`skill` 是 preset 行带来的工具（presets/dispatch-mode.patch.yml:142-146），
-  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:939），所以队员天然保留它 ——
+  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:990），所以队员天然保留它 ——
   // 于是「队员能不能用 skill」这件事**没有任何闸门**。谁哪天把 skill 加进 deny 名单，队员会
   // 同时失去工具**和**技能目录，而插件照常加载、/team 照常可用、配置页照常渲染：与 2026-10-07
   // 修掉的「/team 静默拒收附件」是同一类失效模式（坏了不报，只是能力没了）。
@@ -631,8 +632,10 @@ async function main() {
       // 2026-11-19 5310→5510：与 selftest 预算表 / INTERFACES §2.1 同步。
       // 唯一来源是 PLAYBOOK 新增的「长跑 ≠ 卡死」两条判据（真机 session-9677126a：
       // 一个跑了 1266 秒、96 次工具调用、死前还在取证的队员被当成「长时间无产出」中断）。
-      if (ownLead > 5510) return `Lead 侧自有段落 ${ownLead} 字符 > 5510`;
-      if (ownMate > 2050) return `队员侧自有段落 ${ownMate} 字符 > 2050`;
+      // 2026-12-04：5510→5830 / 2050→2150，与 selftest 预算表 / INTERFACES §2.1 同一个来源同步
+      // （队员互发取证包 handoff_evidence 的两条提示词）。三处数字必须一起动，否则这条门会红。
+      if (ownLead > 5830) return `Lead 侧自有段落 ${ownLead} 字符 > 5830`;
+      if (ownMate > 2150) return `队员侧自有段落 ${ownMate} 字符 > 2150`;
       if (leadPrompt.length < ownLead) return '渲染结果比源文本还短（PLAYBOOK/策略段没注册上？）';
       // 注意：队员的**角色简报不在系统提示词里**（它是第一条 user 消息），所以这里只对队员卡。
       if (scoutPrompt.length < playbook.TEAMMATE_CARD.length) return '渲染结果比队员卡还短（卡没注册上？）';
@@ -735,7 +738,7 @@ async function main() {
   // 复现 2026-09-28 用户截到的「宿主诊断（配置文件可能有问题）」假警报：
   //   ① 信息性记录（DSH 主目录 / 配置文件）与真故障共用一条通道，页面在**一切正常**时
   //      也渲染成红色告警；
-  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:607）与
+  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:651）与
   //      `writeStatusFile()`（同文件 :749 调用 → :796 定义，内部 :816 `getConfigPath`）都是 fire-and-forget，
   //      而旧实现把「已算过」的检查放在 `await settings.prepareDocument()` **之前**、
   //      赋值放在 await **之后**，于是第二个调用者从同一个窗口挤进来又算了一遍。
@@ -856,12 +859,141 @@ async function main() {
   const commandNames = (scopeKey) => commands.list(scopeKey).map((descriptor) => descriptor.name);
   const toolExists = (name, scopeKey) => root.get('tools').get(name, scopeKey) !== undefined;
 
+  // ── 队员互发消息的地基：listMembers 必须归一到树根（2026-12-04）──────────────────
+  // 为什么钉它：rc.3 的 subagents.listDescendants(rootId) 是**从给定 id 往下枚举**，而
+  // agentTeams.listMembers 在 0.2.2-rc.5 里整个方法不存在（asar 全库 grep 0 命中）。
+  // 原先所有调用点都传 caller —— 对 Lead 恰好对，对**队员完全错**：队员只会列出自己名下的
+  // 子代理（通常没有），名单里只剩一行「自己，标成 lead」，既看不到队友也看不到真 Lead。
+  // 那就等于「队员之间没法互相发消息」：不是 sendMessage 不让发，是它不知道名字。
+  {
+    const teamApiModule = await import(libUrl('team-api.js'));
+    const leadAgent = { id: 'SESSION-LEAD', session: { id: 'SESSION-LEAD' } };
+    const memberAgent = { id: 'SESSION-MEMBER', session: { id: 'SESSION-MEMBER' } };
+    // fixture 必须**按 rootId 分叉**：真实语义下 listDescendants(rootId) 只返回 rootId **名下**的
+    // 子代理。若两份 rootId 返回同一份数组，那「传队员当根」也会碰巧看到全部队友 ——
+    // 断言就失去了鉴别力（第一版就是这样，变异测试没红，才发现 fixture 不真）。
+    const ROOT_DESCENDANTS = [
+      { kind: 'child', id: 'SESSION-MEMBER', name: 'builder', activity: 'running', depth: 1, path: 'builder' },
+      { kind: 'child', id: 'SESSION-VERIFY', name: 'verify', activity: 'inactive', depth: 1, path: 'verify' },
+    ];
+    const MEMBER_DESCENDANTS = [];
+    const seenRoots = [];
+    const fakeSubagents = {
+      // 官方语义：rootOf(队员) 返回 Lead；rootOf(Lead) 返回它自己（manager.ts:509-522）。
+      rootOf: (agent) => (agent && agent.id === 'SESSION-MEMBER' ? leadAgent : agent),
+      listDescendants: async (rootId) => {
+        seenRoots.push(rootId);
+        return rootId === 'SESSION-LEAD' ? ROOT_DESCENDANTS : MEMBER_DESCENDANTS;
+      },
+    };
+
+    // 注意：check() 是**同步**的（传 async 函数会拿到 Promise 并被判假失败，见 :700 的注释）。
+    // 所以先把两个 await 结果取到，再用同步 check 断言 —— 不要在这里写 async。
+    const asMember = await teamApiModule.listMembers({ subagents: fakeSubagents, lead: memberAgent });
+    const asLead = await teamApiModule.listMembers({ subagents: fakeSubagents, lead: leadAgent });
+
+    void leadAgent; void memberAgent; void seenRoots;
+    global.__memberRows = asMember;
+    global.__leadRows = asLead;
+    global.__seenRoots = seenRoots;
+  }
+
+  check('队员互发消息地基：队员调 list_agents 拿到的是完整名单（含 lead 与所有队友），不是只有自己', () => {
+    const rows = global.__memberRows || [];
+    const names = rows.map((row) => row && row.name);
+    if (!names.includes('lead')) return `队员的名单里没有 lead：${JSON.stringify(names)}`;
+    if (!names.includes('builder')) return `队员的名单里没有队友 builder：${JSON.stringify(names)}`;
+    if (!names.includes('verify')) return `队员的名单里没有队友 verify：${JSON.stringify(names)}`;
+    const leadRow = rows.find((row) => row && row.name === 'lead');
+    if (!leadRow || leadRow.role !== 'lead') return `lead 行的 role 不对：${JSON.stringify(leadRow)}`;
+    return true;
+  });
+
+  check('队员互发消息地基：listMembers 内部**归一到树根**再枚举（不是拿 caller 当根）', () => {
+    const roots = global.__seenRoots || [];
+    if (roots.length === 0) return 'listDescendants 一次都没被调用（走错分支了？）';
+    for (const id of roots) {
+      if (id !== 'SESSION-LEAD') return `listDescendants 拿到了非树根的 id "${id}" —— 队员会只看到自己`;
+    }
+    return true;
+  });
+
   check('host apply()：注册了配置页路由，且没打挂已有的工具注册面', () => {
     if (route === undefined) return `没有注册 /zws-dispatch-agent-team/api，已注册：${JSON.stringify(fakeWebServer.routes)}`;
     if (typeof route.handler !== 'function') return 'route.handler 不是函数';
     if (root.get('tools').view(KEY.lead).visible.size < appliedBefore) return 'apply() 反而弄丢了工具';
     return true;
   });
+
+  // ── 真链路：超限请求体必须 413 且连接被断开（2026-12-04）──────────────────────────
+  // 为什么必须用**真 http server** 而不是断言源码字符串：这条判据的对象是「线上行为」。
+  // 2026-12-04 的探针（.probe-tmp/probe-readbody-adversarial.mjs）实测两件事：
+  //   ① 原先的猜测「剩余字节会被当成下一个请求读走」**不成立**（后续请求都正常）；
+  //   ② 但「回 200」与「不断开」是真缺陷：客户端拿不到状态码、且可以继续灌数据。
+  // 这条门钉的是修复后的行为：413 + socket 断开 + 服务端不再读。
+  {
+    const MODULE_PATH = '/zws-dispatch-agent-team/api';
+    const server = http.createServer((req, res) => {
+      try {
+        route.handler(req, res);
+      } catch (error) {
+        try { res.destroy(); } catch { /* 已死 */ }
+        void error;
+      }
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const post = (body) => new Promise((resolve) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        agent,
+        method: 'POST',
+        path: MODULE_PATH,
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+          'x-dsh-plugin': 'zws-dispatch-agent-team',
+        },
+      }, (res) => {
+        let out = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { out += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, out }));
+        res.on('error', (error) => resolve({ error: String(error.message) }));
+      });
+      req.on('error', (error) => resolve({ error: String(error.message) }));
+      req.end(body);
+    });
+    // 1.5 MiB > MAX_BODY(1 MiB)：这条必须被拒绝。
+    const oversize = await post(JSON.stringify({ op: 'get', pad: 'x'.repeat(1_500_000) }));
+    // 紧接着一条正常请求：证明连接层没有被打挂、后续请求仍能正常成交。
+    const normal = await post(JSON.stringify({ op: 'get' }));
+    agent.destroy();
+    await new Promise((resolve) => server.close(resolve));
+
+    check('真链路：超限请求体回 413（状态码必须真的送达客户端，不接受 ECONNRESET 蒙混）', () => {
+      // ⚠️ 这条门第一版写成「413 或 ECONNRESET 都算过」，于是把 413 改回 200 也照样绿 ——
+      // 变异测试当场抓到（destroy 之后响应发不出去，两种实现都只看到 ECONNRESET）。
+      // 现在必须**真的收到** 413 且响应体含「请求体过大」，才算是把状态码送到了客户端。
+      if (oversize.error !== undefined) {
+        return `超限请求在客户端就失败了（${oversize.error}）——413 根本没送达，等于换了个看不见的状态码`;
+      }
+      if (oversize.status !== 413) return `超限请求状态码 ${oversize.status}，期望 413`;
+      if (!String(oversize.out).includes('请求体过大')) {
+        return `413 的响应体不含「请求体过大」：${String(oversize.out).slice(0, 200)}`;
+      }
+      return true;
+    });
+    check('真链路：超限之后同一 agent 上的正常请求仍能成交（连接层没被打挂）', () => {
+      if (normal.error !== undefined) return `超限之后的正常请求失败了：${normal.error}`;
+      if (normal.status !== 200) return `正常请求状态码 ${normal.status}，期望 200`;
+      const parsed = JSON.parse(normal.out || '{}');
+      if (parsed.ok !== true) return `正常请求被拒：${String(normal.out).slice(0, 200)}`;
+      return true;
+    });
+  }
 
   // 问「宿主半有没有把它注册进全局层」，要用一个**没有任何作用域层**的 key：
   // 传 KEY.lead 会连测试自己铺的 preset 夹具一起看到（夹具里正好有同名的 deny-target）。
@@ -2756,6 +2888,84 @@ async function main() {
     if (leadDefinitions.some((definition) => definition.name === roster.REPORT_TOOL_NAME)) return 'Lead 也拿到了 report_result（应当只给队员）';
     return true;
   });
+
+  // ── 队员 → 队员投递取证包（2026-12-04 用户需求）─────────────────────────────────
+  // 用**真实的工具定义**跑，不用手搓桩：上面 memberDefinitions 就是生产同一份 teamToolDefinitions。
+  const handoffTool = memberDefinitions.find((definition) => definition.name === roster.HANDOFF_TOOL_NAME);
+  const leadHandoffTool = leadDefinitions.find((definition) => definition.name === roster.HANDOFF_TOOL_NAME);
+
+  check('handoff_evidence 两侧都注册（队员要给审查者发；Lead 也要能投给审查者做独立复核）', () => {
+    if (handoffTool === undefined) return '队员的工具面里没有 handoff_evidence';
+    if (leadHandoffTool === undefined) return 'Lead 的工具面里没有 handoff_evidence';
+    return true;
+  });
+
+  // ⚠️ sentMessages 是**多个门共享**的账（report_result 的门数它、broadcast 的门也数它）。
+  // 所以这里**另造一份域服务**（同一个 fixture，只是自己的 sentMessages），而不是给共享数组
+  // 打 push 补丁 —— 猴补丁第一版跑通了，但它会悄悄改变其它门的观测量，是给后人埋雷。
+  const handoffSent = [];
+  const handoffTeams = {
+    ...reportTeams,
+    sendMessage(caller, request) {
+      handoffSent.push({ caller, request });
+      return { ok: true, messageId: 'handoff-message-test', status: 'accepted' };
+    },
+  };
+  const handoffToolOnOwnLedger = toolsModule
+    .teamToolDefinitions({ runtime: reportRuntime, agentTeams: handoffTeams, include: roster.MEMBER_TEAM_TOOL_NAMES })
+    .find((definition) => definition.name === roster.HANDOFF_TOOL_NAME);
+  await (async () => {
+    const result = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '修了配置页超限回 200 的问题',
+        claims: ['超限现在回 413', '正常请求仍能成交'],
+        commands: [
+          { command: 'node tools/integration-test.cjs', output: '249/249 通过' },
+          { command: 'git diff --stat', output: 'lib/index.js | 12 +++---', cwd: 'D:/repo' },
+        ],
+        logs: [{ path: '.probe-tmp/probe.log', note: '三种策略对照' }],
+        concerns: ['destroy 与 flush 是竞态的'],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：投递给**另一名队员**（不是 lead），正文是自带编号的取证包', () => {
+      if (result.accepted !== true) return JSON.stringify(result);
+      if (result.target !== 'builder') return `投给了 ${result.target}，期望 builder`;
+      if (result.targetRole !== 'teammate') return `targetRole=${result.targetRole}，期望 teammate`;
+      if (result.commandsSent !== 2) return `commandsSent=${result.commandsSent}`;
+      if (result.claimsSent !== 2) return `claimsSent=${result.claimsSent}`;
+      if (result.logsSent !== 1) return `logsSent=${result.logsSent}`;
+      if (result.concernsSent !== 1) return `concernsSent=${result.concernsSent}`;
+      if (handoffSent.length !== 1) return `sendMessage 调用 ${handoffSent.length} 次，期望 1`;
+      const sent = handoffSent[0];
+      const text = sent.request.content.map((block) => block.text || '').join('');
+      if (!text.includes('node tools/integration-test.cjs')) return '正文里没有真实命令';
+      if (!text.includes('249/249 通过')) return '正文里没有真实输出';
+      if (!text.includes('我自己觉得可疑')) return '正文里没有 concerns 节';
+      if (!text.includes('1) ')) return '正文里没有逐条编号（审查者无法引用编号）';
+      return true;
+    });
+  })();
+  await (async () => {
+    // 拼错名字必须**在这里**被拒，并列出可用队友 —— 不许被官方当成会话 id 混过去。
+    let error;
+    try {
+      await handoffToolOnOwnLedger.execute(
+        { target: 'buildr', summary: 'x', claims: ['a'] },
+        { agent: { id: 'scout-agent' } },
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    check('handoff_evidence：拼错名字被拒并列出可用队友（不当成会话 id 混过去）', () => {
+      if (error === undefined) return '拼错名字竟然投递成功了';
+      const message = String(error.message || error);
+      if (!message.includes('没有叫')) return `报错没指出"没有这个成员"：${message.slice(0, 200)}`;
+      if (!message.includes('builder')) return `报错没列出可用队友：${message.slice(0, 200)}`;
+      return true;
+    });
+  })();
 
   await (async () => {
     const result = await reportTool.execute(

@@ -20,7 +20,7 @@
 | 5 | §3:56「所有函数都接受宿主 ctx 作为第一个参数」 | 与同段签名自相矛盾：`peekConfig()` / `isEnabled(agent)` / `status(agent)` / `peekRevision()` 都不收 ctx |
 | 6 | §3.1:80/85 策略段与队员卡段 `order: 60` | **代码是 600**（`lib/runtime.js` 的 `TEAM_POLICY_ORDER` / `TEAMMATE_CARD_ORDER`），官方槽位 `TEAM_POLICY = 600`（dsh-system-prompt `SECTION_ORDERS`）。按 60 实现会把两段插到错误位置 |
 | 7 | §3.1「顺序固定」清单 | 队员侧现在多了三步：**清空工具用法段**（`muteToolSections`）、**收窄继承面工具**（`restrictTeammateTools`）、**只注册队员子集团队工具**（`MEMBER_TEAM_TOOL_NAMES`） |
-| 8 | §3.1:81/86 + §4:135/167-168「队员也是九个团队工具」 | 队员有 **9 个**（九个减去 `spawn_teammate` / `interrupt_agent`，再加队员专用的 `report_result` 与 `ask_lead`），见 `MEMBER_TEAM_TOOL_NAMES` |
+| 8 | §3.1:81/86 + §4:135/167-168「队员也是九个团队工具」 | 队员有 **10 个**（九个减去 `spawn_teammate` / `interrupt_agent`，再加队员专用的 `report_result` 与 `ask_lead`，以及两侧都有的 `handoff_evidence`），见 `MEMBER_TEAM_TOOL_NAMES` |
 | 9 | §3.2:100-107、319-325「监听器必须写成」 | 现行实现多两件事：本次 spawn 的**显式路由钉** `spawnRoutes`，以及**只有模型真的广告该档位才写** `reasoningEffort`（`effortAdvertised`） |
 | 10 | §3.3:120-122「`prepareDocument()` 取 dirname 即 DSH 主目录」 | **错**。`prepareDocument()` 返回的是 **profile 的 patch 路径**；现行实现按 `<home>/profiles/<profile>/<file>` 剥三段，再用 `<候选>/profiles` 是否为目录确认（`lib/runtime.js` 的 `resolveDshHome`） |
 | 11 | §4:164「identity prefix 照抄官方英文」 | 已整体替换为中文 `teammateBrief`（`lib/playbook.js`），并且把角色简报拼在 Lead 写的任务正文**之前** |
@@ -103,7 +103,7 @@ export const ROLE_BY_ID;            // Record<id, role>
 // 注意：以下 5 个为 2026-09-28 新增（队员能力面真值，与角色无关；见 §0.1 第 3 条）：
 export const TEAM_TOOL_NAMES;             // 九个团队工具名（真值在这里，不在 lib/tools.js）
 export const LEAD_ONLY_TEAM_TOOL_NAMES;   // ['spawn_teammate','interrupt_agent']
-export const MEMBER_TEAM_TOOL_NAMES;      // 队员可见的 9 个 = 九个减去上面两个，再加队员专用的 report_result 与 ask_lead
+export const MEMBER_TEAM_TOOL_NAMES;      // 队员可见的 10 个 = 九个减去上面两个，再加队员专用的 report_result 与 ask_lead，以及两侧都有的 handoff_evidence
 export const TEAMMATE_TOOL_DENY;          // 队员身上要摘掉的工具名（继承面来的）。**不许含 'skill'**：见 §3.5。
                                           //    也不许含**队员 own 层注册**的 9 个团队工具名（restrict 摘不掉 own 层）；
                                           //    但 Lead 专属且官方确实注册在继承面上的（\`interrupt_agent\`）**必须**在里面：
@@ -124,6 +124,12 @@ export const TOOLS_REMOVED_IN_RC3;        // rc.3 已删除的官方工具名（
 // 注意：以下 5 个为 2026-10-04 新增（§8 三条建议落地）：
 export const BROADCAST_TOOL_NAME;         // 'broadcast_message'（Lead 专属）
 export const ASK_LEAD_TOOL_NAME;          // 'ask_lead'（队员专用）
+// 2026-12-04 新增（用户需求：队员之间直接发消息，且要能"直捣黄龙"）：
+export const HANDOFF_TOOL_NAME;           // 'handoff_evidence'（两侧都有：队员→队员 / Lead→审查者）
+export const HANDOFF_LIMITS;              // 该工具每个字段的上限（与 REPORT_LIMITS 同口径，防整段日志灌入）
+                                          // 依据：官方 sendMessage 本来就允许队员互发（subagents.sendMessage 只拒
+                                          // 发给自己，不要求发件人是祖先），卡住的是 list_agents 的树根解析
+                                          // —— 已于同日修（team-api.listMembers 内部归一到 rootOf）。
 export const TRUNCATED_DIAGNOSTIC;        // 截断标志的固定文案（进成员行 diagnostics）
 export function planBroadcastTargets(members, {targets?, includeInactive?, callerName?});
                                     // -> {targets[], skipped[{target,reason}]}；纯函数，selftest 直测
@@ -233,11 +239,11 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 
 | 文本 | 预算 | 当前 | 谁在读 |
 |---|---|---|---|
-| `PLAYBOOK` | ≤ 4650 | **4649** | 调度模式的**每一次**请求（Lead）；2026-11-07 上调来源=提问机制升级（分级制+四维准入+记账三分+复核三态，用户 R4 拍板）。**2026-11-28（P1-F）**：加「接管后仍不过就交人」+33 字符；同一提交内**先做真减法**——§一 与 §六 各写过一遍「术语与取舍定下来就派 scribe」「交付后核对写入」，属可删的重复，合并成 §一 一处（并把 §六 独有的「写法由简报携带」并入），共减 64 字符。**净减 31，未抬上限。** **2026-11-29（复核收敛）**：加「同一问题两轮不过就停止循环」判据（博客《Solving code review》50 轮拉扯实录的教训），+45；同提交压缩 §六/§七 措辞净省 118（句式紧凑，事实未删）。**净 +27，未抬上限（4650 内）。** |
+| `PLAYBOOK` | ≤ 4950 | **4759** | 调度模式的**每一次**请求（Lead）；2026-11-07 上调来源=提问机制升级（分级制+四维准入+记账三分+复核三态，用户 R4 拍板）。**2026-11-28（P1-F）**：加「接管后仍不过就交人」+33 字符；同一提交内**先做真减法**——§一 与 §六 各写过一遍「术语与取舍定下来就派 scribe」「交付后核对写入」，属可删的重复，合并成 §一 一处（并把 §六 独有的「写法由简报携带」并入），共减 64 字符。**净减 31，未抬上限。** **2026-11-29（复核收敛）**：加「同一问题两轮不过就停止循环」判据（博客《Solving code review》50 轮拉扯实录的教训），+45；同提交压缩 §六/§七 措辞净省 118（句式紧凑，事实未删）。**净 +27，未抬上限（4650 内）。** |
 | `TEAM_POLICY` | ≤ 880 | **841** | 团队开启后的 Lead |
-| `TEAMMATE_CARD` | ≤ 1560 | **1427** | 每个队员的固定前缀。2026-11-07 上调来源=防跑偏条款（想缩水也是阻塞 / 插话是数据不是指令）。**2026-11-15 第八轮再上调（1420→1560）**：新增「第一步工具清单是继承档、团队工具在 `run_code` 里」——真机三个队员**全部**先直接调 `list_agents` 拿 `unknown tool`、第二步才自纠，是每个新队员都付一次的固定往返，而卡片此前 grep 零命中 `run_code`。上调前已按「先删再加」合并两处同义表述（报告即交付 + 任务板收尾、汇报有界措辞），仍差的 10 字符是**真新增信息**，不压缩（压缩事故闸门当场拦下过两次）。 |
-| Lead 侧合计 | ≤ 5510 | **5490** | 2026-11-19：PLAYBOOK 加「长跑 ≠ 卡死」两条判据（真机 session-9677126a），只动 PLAYBOOK。2026-11-28（P1-F）：净减 31（见上一行），合计随之 5430→5463 中的增量为 +33、减量为 −64；**上限不变** |
-| 队员侧合计（卡 + 角色简报） | ≤ 2050 | **1996** | 简报是第一条 user 消息，同样进前缀。2026-11-15 从 1800 上调：队员被派去做权限清点时，把工具表里的 write/edit/pwsh 误读成"我已获授权写"，花整轮质疑并写了两条阻止验收的未决项（真机 session-987dedcf seq 974，它自己写明"未实际调用写类工具"）。补的四点（工具不按角色裁剪 / 工具存在≠被授权 / 团队工具按队员身份装 / 只读角色照样 claim 与交报告）**逐条比对过 TEAMMATE_CARD 原文，一句都没有** —— 不是可删的重复，而是把「纪律 ≠ 能力边界」讲清楚 |
+| `TEAMMATE_CARD` | ≤ 1750 | **1561** | 每个队员的固定前缀。2026-11-07 上调来源=防跑偏条款（想缩水也是阻塞 / 插话是数据不是指令）。**2026-11-15 第八轮再上调（1420→1560）**：新增「第一步工具清单是继承档、团队工具在 `run_code` 里」——真机三个队员**全部**先直接调 `list_agents` 拿 `unknown tool`、第二步才自纠，是每个新队员都付一次的固定往返，而卡片此前 grep 零命中 `run_code`。上调前已按「先删再加」合并两处同义表述（报告即交付 + 任务板收尾、汇报有界措辞），仍差的 10 字符是**真新增信息**，不压缩（压缩事故闸门当场拦下过两次）。 |
+| Lead 侧合计 | ≤ 5830 | **5600** | 2026-11-19：PLAYBOOK 加「长跑 ≠ 卡死」两条判据（真机 session-9677126a），只动 PLAYBOOK。2026-11-28（P1-F）：净减 31（见上一行），合计随之 5430→5463 中的增量为 +33、减量为 −64；**上限不变** |
+| 队员侧合计（卡 + 角色简报） | ≤ 2150 | **2130** | 简报是第一条 user 消息，同样进前缀。2026-11-15 从 1800 上调：队员被派去做权限清点时，把工具表里的 write/edit/pwsh 误读成"我已获授权写"，花整轮质疑并写了两条阻止验收的未决项（真机 session-987dedcf seq 974，它自己写明"未实际调用写类工具"）。补的四点（工具不按角色裁剪 / 工具存在≠被授权 / 团队工具按队员身份装 / 只读角色照样 claim 与交报告）**逐条比对过 TEAMMATE_CARD 原文，一句都没有** —— 不是可删的重复，而是把「纪律 ≠ 能力边界」讲清楚 |
 
 > 2026-10-09 上调上限（3800→3900、1150→1200、合计 4900→5000 / 1550→1600）：新增用户要求的
 > PTC 借鉴纪律（批量取证 / 先过滤后汇报），并修回同一次压缩中**误删的细节**（URL、「不知道就说
@@ -254,6 +260,12 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 > 同时 `presets/dispatch-mode.patch.yml` 的 `tool-ask-user.timeout` 从 600 改为 **-1**：有限期限到期
 > 返回 `{"pending":true}`，等于**在没有答案时把模型放行**，之后的答案以另一条 user 消息在新回合送达 ——
 > 那是同一个「断」的第二条路径（实测本机 4 个会话真出现过 pending）。selftest 有闸门钉住 -1。
+>
+> **2026-12-04 上调（PLAYBOOK 4650→4950、CARD 1560→1750、合计 5510→5830）**：唯一来源是用户新需求
+> 「加上队员之间发消息」——新增的是两条**此前完全不存在**的协作路径（队员→队员的取证包投递、
+> 以及 Lead 派活时要指定这条路径），两处措辞都已压到只剩 `claims/commands/logs/concerns` 四个字段名。
+> 依据：官方 `subagents.sendMessage` 本来就允许队员互发（只拒发给自己，manager.ts:570-571），
+> 真正卡住的是 `list_agents` 的树根解析（同批已修，见 §2 的 2026-12-04 条）。
 >
 > 2026-10-14 上调四段预算（4000→4250 / 800→880 / 1250→1400 / 合计 5000→5150 与 1650→1800）：
 > 唯一来源是**任务板闭环**这一条新纪律。依据取自 session-00001000 的会话日志——Lead 在 14:13:09
@@ -606,7 +618,7 @@ provider/adapter 集合），并为每个 provider/model 调 `ctx.llm.resolveMod
 两条官方事实（对着装机 0.2.0-rc.2 复核）：
 
 1. `skill` 工具由 preset 行带来（`presets/dispatch-mode.patch.yml:142-146` 的
-   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:939`）。
+   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:990`）。
    注意 `lib/tools.js:$ln-987` 的 `include` 名单只过滤**本插件自己那 15 个团队工具**
    （注释原话：「名单外的工具连 schema 都不注册」），**不动** preset 继承来的工具面。
 2. 目录注入在 `dsh-tool-skill/lib/index.js:203-236`：挂在 `agent/pre-step` 上，注入一条

@@ -366,10 +366,26 @@ Lead 自己复核关键结论后给你最终答案
 | `list_agents` / `wait_agent` / `interrupt_agent` | 看成员状态、等变化、打断某个队员 |
 | `team_task_create` / `team_task_list` / `team_task_get` / `team_task_update` | 共享任务板（含写域与依赖） |
 | `wake_teammate` | 队员被输出上限截断、没交报告时叫它**从断点续写** |
+| `handoff_evidence` | 把一份**可复算的取证包**投给某个队员（claims + 真跑的命令与真实输出 + 日志路径 + 自己没底的地方） |
 | `enable_agent_team` / `disable_agent_team` | 开启 / 关闭团队（`/team` 的模型侧入口） |
 
 队员看到的是另一份子集：没有 `spawn_teammate` / `interrupt_agent`（只有 Lead 能创建或打断），
 多一个 `report_result`（交付报告）与 `ask_lead`（中途向 Lead 提问），也没有目标与子代理工具。
+
+### 队员之间可以直接互发消息（`handoff_evidence`）
+
+`list_agents` 给的是**全树名单**（Lead 与队员看到的是同一份），所以落地的队员可以直接把活交给
+审查的队员，不必绕回 Lead 排队。`handoff_evidence` 要求四样东西：
+
+| 字段 | 为什么必须是它 |
+|---|---|
+| `claims` | 每一条都是**可独立判真假**的声称；审查者逐条裁决，不许只看总述 |
+| `commands` | **真跑过的命令 + 真实输出**。只给命令 = 「我说我跑了」；只给输出 = 不知道哪来的 |
+| `logs` | 只给**路径 + 一行摘要**，不贴正文 —— 审查者是另一个上下文窗口，整段日志灌进去等于烧光它的预算 |
+| `concerns` | 发件人自己**最没底**的地方。这是「精准攥写修复指令」的第一手输入，比审查者自己猜准得多 |
+
+拼错名字会被拒并列出可用队友 —— 不会被当成会话 id 混过去（官方 `resolveName` 对不含斜杠的
+未知名字会原样返回，等于把「拼错」变成「成员不可用」；这条我们不用官方的那个行为）。
 
 ---
 

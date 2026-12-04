@@ -146,7 +146,13 @@ function functionBodyOf(source, needle) {
     // 2026-10-04：ask_lead 同为队员专用（审查 §8 建议 C）——Lead 没有汇报对象，也不该有。
     // 这条断言**故意**钉死名单：加队员专用工具必须同时改这里 + lib/tools.js 的 memberOnly + 文档计数。
     const memberOnly = roster.MEMBER_TEAM_TOOL_NAMES.filter((name) => !teamTools.has(name));
-    assert.deepEqual(memberOnly, [roster.REPORT_TOOL_NAME, roster.ASK_LEAD_TOOL_NAME], `队员专用工具名单变了：${memberOnly.join(', ')}`);
+    // 2026-12-04：handoff_evidence 是**两侧都有**的自加工具（Lead 也能把取证包投给审查者）。
+    // 它不在官方镜子名单 TEAM_TOOL_NAMES 里，所以会落进 memberOnly —— 那是「不在官方镜子里」的
+    // 事实，不是「队员专用」的语义。这里把它从 memberOnly 里排掉后，再单独钉「两侧都必须有」。
+    const memberOnlyStrict = memberOnly.filter((name) => name !== roster.HANDOFF_TOOL_NAME);
+    assert.deepEqual(memberOnlyStrict, [roster.REPORT_TOOL_NAME, roster.ASK_LEAD_TOOL_NAME], `队员专用工具名单变了：${memberOnlyStrict.join(', ')}`);
+    assert.ok(memberTools.has(roster.HANDOFF_TOOL_NAME), '队员拿不到 handoff_evidence：队员互发消息能力等于没有');
+    assert.ok(roster.LEAD_TEAM_TOOL_NAMES.includes(roster.HANDOFF_TOOL_NAME), 'Lead 拿不到 handoff_evidence（它也要能把取证包投给审查者）');
     assert.ok(!roster.LEAD_TEAM_TOOL_NAMES.includes(roster.ASK_LEAD_TOOL_NAME), 'ask_lead 泄漏给了 Lead 名单');
     assert.ok(!roster.TEAM_TOOL_NAMES.includes(roster.ASK_LEAD_TOOL_NAME), 'ask_lead 不该进官方镜子名单 TEAM_TOOL_NAMES');
     const expected = [...roster.TEAM_TOOL_NAMES.filter((name) => !leadOnly.has(name)), ...memberOnly];
@@ -749,7 +755,7 @@ function functionBodyOf(source, needle) {
       const mentioned = leadText.includes(name) || (name.startsWith('team_task_') && leadText.includes('team_task_'));
       assert.ok(mentioned, 'Lead 提示词没提 ' + name + '：装了却不告诉它，等于白占每次请求的前缀');
     }
-    for (const name of [roster.REPORT_TOOL_NAME, roster.ASK_LEAD_TOOL_NAME]) {
+    for (const name of [roster.REPORT_TOOL_NAME, roster.ASK_LEAD_TOOL_NAME, roster.HANDOFF_TOOL_NAME]) {
       assert.ok(playbook.TEAMMATE_CARD.includes(name), '队员卡没提队员专用工具 ' + name);
     }
     // Lead 专属工具不许出现在队员卡里（队员调不通, 只会浪费一轮）。
@@ -818,10 +824,13 @@ function functionBodyOf(source, needle) {
     const undocumented = [...actual].filter((name) => !documented.has(name));
     assert.deepEqual(ghost, [], `文档列了但代码里没有（假接口）：${ghost.join(', ')}`);
     assert.deepEqual(undocumented, [], `代码导出了但文档没列（别人按文档改就会漏）：${undocumented.join(', ')}`);
-    // 清单里写死的数量注释也必须为真（MEMBER=9 个、官方九个）。
-    assert.equal(roster.MEMBER_TEAM_TOOL_NAMES.length, 9, '§1 注释写着队员 9 个');
+    // 清单里写死的数量注释也必须为真（MEMBER=10 个、官方九个、Lead=12 个）。
+    // 2026-12-04：MEMBER 9→10 / LEAD 11→12。唯一来源是 handoff_evidence（队员互发取证包），
+    // 它**两侧都注册**（队员要给审查者发、Lead 也可能要把取证包投给审查者做独立复核），
+    // 所以两个名单各 +1；官方九个团队工具的数量不动。
+    assert.equal(roster.MEMBER_TEAM_TOOL_NAMES.length, 10, '§1 注释写着队员 10 个');
     assert.equal(roster.TEAM_TOOL_NAMES.length, 9, '§1 注释写着官方九个团队工具');
-    assert.equal(roster.LEAD_TEAM_TOOL_NAMES.length, 11, '§1 注释写着 Lead = 官方九个 + 为 Lead 加的两个');
+    assert.equal(roster.LEAD_TEAM_TOOL_NAMES.length, 12, '§1 注释写着 Lead = 官方九个 + 为 Lead 加的三个');
     // 2026-11-17：9 → 10。补进去的是 interrupt_agent（Lead 专属，却漏在 deny 之外，
     // 详见 lib/roster.js 里那条长注释与 MAINTAINER-NOTES.md §4.5 的那一行）。
     assert.equal(roster.TEAMMATE_TOOL_DENY.length, 10, '§1 的 deny 表(MAINTAINER-NOTES.md §4.5)列了 10 个名字');
@@ -1664,10 +1673,19 @@ function functionBodyOf(source, needle) {
       // 合并后仍超 10 字符，因为**新信息是真的**、且合并已到极限（没有被删掉的是信息不是冗余：
       // 「它对你不可用」与 team_task_update 这两个名字都被压缩事故闸门当场拦下过，已补回）。
       // 所以抬上限，而不是继续压缩。
-      PLAYBOOK: 4650,        // 调度模式方法论（Lead 与所有请求的前缀）。2026-11-19 4450→4650：
+      // 2026-12-04 上调 PLAYBOOK 4650→4950、TEAMMATE_CARD 1560→1750（+300 / +190）。
+      // 唯一来源是**用户新需求**（原话）：「现在整个项目可以 lead 和各个队员之间发消息，
+      // 能不能加上队员之间发消息呢？比如落地执行者把自己的日志以及自己执行的思路等等发给审查者」。
+      // 这不是「往上堆」：新增的是两条**此前完全不存在**的协作路径（队员→队员 的取证包投递，
+      // 以及 Lead 派活时要指定这条路径），且已先做过压缩 —— 两处措辞都压到只剩
+      // claims/commands/logs/concerns 四个字段名与「审查者会原样重跑你的命令」这一条判据。
+      // 依据链：官方 subagents.sendMessage 本来就允许队员互发（只拒发给自己），
+      // 卡住的是 list_agents 的树根解析（同批已修），所以这两句指向的是真实可用的能力。
+      PLAYBOOK: 4950,        // 调度模式方法论（Lead 与所有请求的前缀）。2026-11-19 4450→4650：
                        // 新增「长跑 ≠ 卡死」两条判据（来源是真机 session-9677126a：一个跑了 1266 秒、
       TEAM_POLICY: 880,      // 团队运行期事实（开后才有）
-      TEAMMATE_CARD: 1560,   // 队员卡（每个队员的固定前缀）；留余量，避免再次为「贴边」删信息
+      TEAMMATE_CARD: 1750,   // 队员卡（每个队员的固定前缀）。2026-12-04 1560→1750：队员互发取证包
+                             // （用户新需求；同 PLAYBOOK 那条的理由）。留余量，避免再次为「贴边」删信息
     };
     const actual = {
       PLAYBOOK: playbook.PLAYBOOK.length,
@@ -1684,7 +1702,9 @@ function functionBodyOf(source, needle) {
     const mate = actual.TEAMMATE_CARD + playbook.teammateBrief('scout', 'scout').length;
     // 2026-11-19 5310→5510：PLAYBOOK 加了「长跑 ≠ 卡死」两条判据（真机 session-9677126a），
   // 只动 PLAYBOOK，Lead 合计跟着 +200；其余分项一个字节都没变。
-  assert.ok(lead <= 5510, `Lead 侧提示词 ${lead} > 5510 字符`);
+  // 2026-12-04：5510→5830（+320）。只随 PLAYBOOK 那次上调走（4650→4950 的 300 + 20 余量），
+  // 其余分项一个字节都没动 —— 理由见上面 budget 表里的同日期注释。
+  assert.ok(lead <= 5830, `Lead 侧提示词 ${lead} > 5830 字符`);
     // ── 2026-11-15：上限从 1800 抬到 1960（+160）───────────────────────────
     // 理由（真机 session-987dedcf 第五轮 seq 974）：队员被派去做「权限清点」时，
     // 把工具表里的 write/edit/pwsh 当成了「我被授予了写权限」，花整轮时间质疑、
@@ -1705,7 +1725,9 @@ function functionBodyOf(source, needle) {
     // 2026-11-15 第八轮同步上调（2010→2050）：卡片那句「第一步清单是继承档、团队工具在 run_code 里」
     // 是实测出来的真新增信息（三个队员全部踩了同一步）；2026-11-17 修好安装时机后那句话收短了，卡 1430。
     // 抬上限而不是继续压缩——压缩事故闸门已经当场拦下过两次「删掉的是信息不是冗余」。
-    assert.ok(mate <= 2050, `队员侧提示词 ${mate} > 2050 字符`);
+    // 2026-12-04：2050→2150（+100）。只随 TEAMMATE_CARD 那次上调走（1560→1750 的实际增量
+    // 是「队员互发取证包」那一条新路径），其余分项一个字节都没动。
+    assert.ok(mate <= 2150, `队员侧提示词 ${mate} > 2150 字符`);
   });
 
   await check('纪律只在 PLAYBOOK、运行期语义只在 TEAM_POLICY（重复写 = 多付钱 + 迟早自相矛盾）', () => {
@@ -4151,6 +4173,94 @@ function functionBodyOf(source, needle) {
     assert.equal(tools.validateReport({ status: 'blocked', summary: '等外部条件' }).acceptance, tools.NOT_VERIFIED_ACCEPTANCE);
   });
 
+  // ⚠️ 本块必须**自己加载模块**：这个作用域里外层已有一个 `const tools = readFileSync(...)`
+  // （:1007 的源码字符串，用于静态扫描）。直接写 handoffTools.validateHandoff 会去调字符串的属性，
+  // 抛的是 TypeError 而不是断言失败 —— 第一版就这么假红四条。
+  const handoffTools = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'tools.js')).href);
+
+  await check('handoff_evidence：空壳取证包必须被拒（只有一句「我干完了」不算证据）', () => {
+    // 这条门的存在理由与 report_result 的「completed 必须有证据」同源（用户 2026-12-04 需求：
+    // 审查者要能「直捣黄龙」）。没有 claims 也没有 commands 的取证包 = 一句「我干完了」。
+    assert.throws(
+      () => handoffTools.validateHandoff({ summary: '改好了', claims: [], commands: [] }),
+      /至少要有一项/u,
+      '空壳取证包必须被拒',
+    );
+    assert.throws(() => handoffTools.validateHandoff({ summary: 'x' }), /至少要有一项/u, '全空也必须被拒');
+    // summary 必填（它回答「这次交付在做什么」，审查者第一眼要看的就是它）。
+    assert.throws(() => handoffTools.validateHandoff({ claims: ['a'] }), /summary/u);
+  });
+
+  await check('handoff_evidence：命令与真实输出必须成对；缺一半就是「我说我跑了」', () => {
+    // 只给命令不给输出 = 无法逐字比对；只给输出不给命令 = 不知道这是哪来的。
+    assert.throws(
+      () => handoffTools.validateHandoff({ summary: 'x', commands: [{ command: 'node --test' }] }),
+      /output/u,
+      'commands[].output 缺失必须被拒（不能只有命令）',
+    );
+    assert.throws(
+      () => handoffTools.validateHandoff({ summary: 'x', commands: [{ output: 'ok' }] }),
+      /command/u,
+      'commands[].command 缺失必须被拒（不能只有输出）',
+    );
+    const ok = handoffTools.validateHandoff({
+      summary: '修好了配置页',
+      claims: ['配置页能打开'],
+      commands: [{ command: 'node tools/selftest.cjs', output: '189/189 通过' }],
+    });
+    assert.equal(ok.commands.length, 1);
+    assert.equal(ok.claims.length, 1);
+    assert.equal(ok.logs.length, 0, '没给 logs 时应当是空数组，不是 undefined');
+    assert.equal(ok.concerns.length, 0);
+  });
+
+  await check('handoff_evidence：日志只收路径与摘要，不许把整段日志塞进一条消息', () => {
+    // 审查者是另一个上下文窗口。整段日志灌进去 = 烧光它的预算（TEAMMATE_CARD「取数与汇报有界」）。
+    assert.throws(
+      () => handoffTools.validateHandoff({ summary: 'x', claims: ['a'], logs: [{ path: 'x'.repeat(401) }] }),
+      /logs\[\]\.path/u,
+      '日志路径超长必须被拒',
+    );
+    const ok = handoffTools.validateHandoff({
+      summary: 'x',
+      claims: ['a'],
+      logs: [{ path: '.probe-tmp/run.log', note: '第 3 段是失败点' }],
+    });
+    assert.equal(ok.logs[0].path, '.probe-tmp/run.log');
+    assert.equal(ok.logs[0].note, '第 3 段是失败点');
+  });
+
+  await check('formatHandoff：正文含分节标题、逐条编号、且每条命令的输出原样带出去', () => {
+    const text = handoffTools.formatHandoff({
+      fromName: 'builder-2',
+      fromRole: 'builder',
+      summary: '修了配置页的 413',
+      claims: ['超限不再回 200', '正常请求仍能成交'],
+      commands: [
+        { command: 'node tools/integration-test.cjs', output: '249/249 通过' },
+        { command: 'git diff --stat', output: 'lib/index.js | 12 ++++++------', cwd: 'D:/repo' },
+      ],
+      logs: [{ path: '.probe-tmp/probe.log', note: '策略 A/B/C 对照' }],
+      concerns: ['destroy 与 flush 是竞态的，我只在 Windows 上测过'],
+    });
+    // 发件人与角色必须出现在首行（审查者要能一眼看出是谁交的货）。
+    assert.ok(text.includes('builder-2'), '正文没有发件人名字');
+    assert.ok(text.includes('builder'), '正文没有发件人角色');
+    // 逐条编号：审查者回复时引用编号即可（这是「精准」的落点）。
+    assert.ok(text.includes('1) '), 'claims/commands 没有编号');
+    assert.ok(text.includes('node tools/integration-test.cjs'), '正文丢了真实命令');
+    assert.ok(text.includes('249/249 通过'), '正文丢了真实输出');
+    assert.ok(text.includes('D:/repo'), 'cwd 给了就必须带出去');
+    // 日志只给路径，不许把正文贴进来（这里只验证路径在、且带 note）。
+    assert.ok(text.includes('.probe-tmp/probe.log'));
+    assert.ok(text.includes('策略 A/B/C 对照'));
+    // concerns 必须单独成节（这是「精准攥写修复指令」的第一手输入）。
+    assert.ok(text.includes('我自己觉得可疑'), 'concerns 没有单独成节');
+    // 没有 commands 时必须**明说**这是「它说它测过了」，不能静默留空。
+    const empty = handoffTools.formatHandoff({ fromName: 'x', summary: 's', claims: ['c'], commands: [], logs: [], concerns: [] });
+    assert.ok(empty.includes('这就是「它说它测过了」'), '没有命令时没有给出警示');
+  });
+
   await check('仓库内的行号指针必须仍指得到它声称的东西（2026-10-15 清掉一批失效后加的闸门）', () => {
     // 起因：我先在文档里写了一句**假指针**（「见 §6」，而 §6 通篇没提那个字段），自查时
     // 意识到这是本仓库最容易复发的一类错 —— **行号会被别人的编辑挪走**。全仓按本闸门
@@ -5154,7 +5264,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2025-2030）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2287-2030）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
