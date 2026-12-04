@@ -16,7 +16,7 @@
  *   1. 队员真的拿不到 create_goal / get_goal / update_goal / subagent / subagent_fork / workflow
  *      / enable_agent_team / disable_agent_team，而 Lead 拿得到；
  *   2. 队员自己作用域注册的团队工具不受 restrict 影响（官方语义：restrict 只过滤继承面），
- *      且队员只拿到 MEMBER_TEAM_TOOL_NAMES 那 9 个（官方九个去掉 spawn_teammate / interrupt_agent，再加队员专用的 report_result 与 ask_lead）；
+ *      且队员只拿到 MEMBER_TEAM_TOOL_NAMES 那 10 个（官方九个去掉 spawn_teammate / interrupt_agent，再加队员专用的 report_result / ask_lead / handoff_evidence）；
  *   3. preset 层写死的 `tool:goal` / `tool:workflow` 用法段被队员的同名空段真的压掉了；
  *   4. 两个不同角色的队员：最终**系统提示词逐字节相同 + 工具目录完全相同**（缓存前缀可共用），
  *      而 Lead 的与队员的不同（这是应有的差异）；
@@ -131,6 +131,13 @@ async function main() {
   let dshSkill;
   let skillFs;
   let toolSkill;
+  // 工作目录服务：`tool-skill` 从 0.2.2-rc.5 起 inject 里多了 `workingDirectory`
+  // （实测 `require('@deepseek-ai/dsh-tool-skill').inject` = ["agents","tools","skills","workingDirectory"]），
+  // 少了它这个插件根本不会激活，于是 skill 工具不存在、技能目录也不会注入 —— 症状与「可见性判据失效」
+  // 一模一样，根因却是「缺一个服务」。官方生产形状里它由 dsh-base 的 working-directory 行提供
+  // （`dsh-base/cordis.patch.yml:166-170`），所以这里照同一形状挂上。
+  let workingDirectorySvc;
+  let toolWorkingDirectory;
   try {
     cordis = await import('@deepseek-ai/cordis');
     scopePkg = await import('@deepseek-ai/dsh-scope');
@@ -223,16 +230,126 @@ async function main() {
   // 现在继承面上**永远**有这个工具，和 deny 名单怎么写无关，断言才真的能抓到回归。
   const PRESET_TOOL_NAMES = [...new Set([...roster.TEAMMATE_TOOL_DENY, 'send_message', 'interrupt_agent', 'read', 'pwsh'])];
 
+  // ── 工具执行器：从 0.2.2-rc.5 起必须**单独挂一个 executor 插件** ──────────────
+  //
+  // 官方在 0.2.2-rc.5 把 `ToolsService.Config` 的 `mode` 改成了 `z.never()`
+  // （`dsh-tools/lib/index.js:406-409`，描述逐字是「Removed. Mount a native or PTC tool executor instead.」），
+  // 所以 `plugin(ToolRuntime, { mode: 'native' })` 现在会在 resolveConfig 阶段抛
+  // `ValidationError: $.mode expected nullable but got native`，fiber 直接落到失败态（state 3），
+  // `get('tools')` 永远 undefined。症状是「服务没起来」，但**根因是配置项被删除**，不是服务坏了。
+  //
+  // 这条曾经在旧宿主上是对的（rc.4 及以前 mode 是合法枚举），所以不是「写错了」，
+  // 是**官方删除了它**。修法按官方那句描述办：挂 `dsh-tool-executor-native` 这个插件，
+  // 由它调 `ctx.tools.setExecutor(new NativeToolExecutor(ctx))`（`dsh-tool-executor-native/lib/index.js:27-29`）。
+  //
+  // 能力探测而不是版本号判断：不同快照上「mode 还能用」与「executor 必须单独挂」都可能成立，
+  // 拿版本号写死会在下一次升级时再红一遍。两个信号各自可观测，缺一即走新路：
+  //   ① `ToolRuntime.Config({ mode: 'native' })` 是否抛错（配置是否已被移除）；
+  //   ② executor 插件是否解析得到（新路是否可行）。
+  let executorPlan = 'config-mode';
+  try {
+    ToolRuntime.Config({ mode: 'native' });
+  } catch {
+    executorPlan = 'separate-executor';
+  }
+  // 解析口必须与 dsh-tools 同源：executor 是它的**同级依赖**，只存在于 dsh 的依赖闭包里，
+  // 插件目录的 junction 上没有它（实测 require.resolve 直接 MODULE_NOT_FOUND）。
+  const { createRequire } = require('node:module');
+  const fromTools = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
+  let NativeExecutor;
+  let PtcExecutorModule;
+  try {
+    NativeExecutor = fromTools('@deepseek-ai/dsh-tool-executor-native');
+    PtcExecutorModule = fromTools('@deepseek-ai/dsh-tool-executor-ptc');
+  } catch {
+    NativeExecutor = undefined;
+    PtcExecutorModule = undefined;
+  }
+  if (executorPlan === 'separate-executor' && NativeExecutor === undefined) {
+    console.error('[integration-test] 官方已移除 tools 的 mode 配置，但 dsh-tool-executor-native 解析不到：');
+    console.error('  这条闸门需要一个能执行工具的 executor 才能跑（官方口径：挂 native 或 PTC executor）。');
+    console.error('  修法：确认全局 dsh 的依赖闭包完整（node tools/repair.cjs 会报依赖接线）。');
+    process.exit(2);
+  }
+
   const root = new Context();
   root.plugin(SystemPrompt, { includeHarnessIdentity: true, personaPrefix: '', includeRuntimeContext: true });
   await tick();
-  root.plugin(ToolRuntime, { mode: 'native' });
-  await tick();
+  if (executorPlan === 'separate-executor') {
+    // 新路：tools 服务先起，executor 随后在**同一 scope** 里选中自己。
+    root.plugin(ToolRuntime, {});
+    await tick();
+    root.plugin(NativeExecutor);
+    await tick();
+  } else {
+    // 旧路（rc.4 及以前）：mode 直接写在 tools 的配置里。
+    root.plugin(ToolRuntime, { mode: 'native' });
+    await tick();
+  }
 
   if (root.get('systemPrompt') === undefined || root.get('tools') === undefined) {
     console.error('[integration-test] systemPrompt / tools 服务没起来，官方 API 形状可能变了。');
+    console.error(`  （executor 方案：${executorPlan}；native executor 解析：${NativeExecutor === undefined ? '失败' : '成功'}）`);
     process.exit(2);
   }
+  console.log(`工具执行器接线：${executorPlan === 'separate-executor' ? '官方已移除 mode 配置 → 单独挂 dsh-tool-executor-native' : 'mode: native（旧宿主）'}`);
+
+  // ── 呈现档声明口：两代宿主各一条路（与 lib/runtime.js 的 declareMemberMode 同形） ────────
+  //
+  // 0.2.2-rc.1 起官方删掉了 `tools.presentAs(mode)` 与 `Config.mode`，改成
+  // **按作用域挂 executor 插件**（`ToolsService.setExecutor`，`dsh-tools/lib/index.js:598`）。
+  // 本台架必须两代都支持：它加载的是 junction 那份 dsh-tools，会随全局 CLI 升级而换代，
+  // 而它要证明的是**本插件的真实安装路径**在每一代上都装配正确。
+  //
+  // 返回值说明这一档是怎么落地的（打印进日志，便于「这台架到底测了哪条路」可复核）：
+  //   'presentAs'  —— 旧宿主，用 presentAs；
+  //   'executor'   —— 新宿主，挂对应 executor；
+  //   'unavailable'—— 这一档在这代宿主上不存在（both），调用方必须跳过而不是假装通过。
+  const toolsApi = () => root.get('tools');
+  const presentation = {
+    mode: 'presentAs',
+    /** 在 scopeCtx 这一层声明呈现档。 */
+    declare(scopeCtx, mode) {
+      const tools = scopeCtx.get('tools');
+      if (typeof tools.presentAs === 'function') {
+        tools.presentAs(mode);
+        return 'presentAs';
+      }
+      // 新宿主：both 档已随 presentAs 一起删除（native / ptc 二选一）。
+      if (mode === 'both') return 'unavailable';
+      const mod = mode === 'native' ? NativeExecutor : PtcExecutorModule;
+      if (mod === undefined) return 'unavailable';
+      scopeCtx.plugin(mod);
+      return 'executor';
+    },
+  };
+  presentation.mode = typeof toolsApi().presentAs === 'function' ? 'presentAs' : 'executor';
+  console.log(`呈现档声明口：${presentation.mode === 'presentAs'
+    ? '旧宿主 tools.presentAs（native / ptc / both 三档）'
+    : '新宿主按作用域挂 executor（native / ptc 两档；both 已被官方删除）'}`);
+
+  // ── wireOf：两代宿主同一判据（放在 main 顶层，两个测试块都要用） ─────────────────
+  //
+  // 旧宿主：`tools.wireSchemas(scope).knownNames`。
+  // 新宿主（0.2.2-rc.1+）：这个方法**已删除**（实测 ToolRuntime.prototype 上没有它），
+  // 官方自己的等价物在 `ToolsService` 的 systemPrompt.tools 回调里：
+  // `this.selectExecutor(scope).describe(this.definitions(scope, toolSet))`
+  // （`dsh-tools/lib/index.js:419`）。`describe` 的返回里 `knownNames` 由官方在 :422 兜底，
+  // 所以这里自己补同样的一步（拿 view(scope).knownNames），语义与旧 wireSchemas 一致：
+  // **送给模型的工具名**，不是 view（程序内可调）那一份。
+  const wireOf = (scopeKey) => {
+    const tools = root.get('tools');
+    if (typeof tools.wireSchemas === 'function') return tools.wireSchemas(scopeKey);
+    const description = tools.selectExecutor(scopeKey).describe(tools.definitions(scopeKey));
+    return {
+      schemas: description.schemas ?? [],
+      knownNames: description.knownNames ?? [...tools.view(scopeKey).knownNames],
+    };
+  };
+
+  // 「这一代宿主还有没有 both 档」是**整份台架共用**的事实（两个测试块都要判），
+  // 所以在 main 顶层算一次：旧宿主 presentAs 在 → 有；新宿主只剩 native/ptc → 没有。
+  const BOTH_MODE_AVAILABLE = presentation.mode === 'presentAs';
 
   // ── fake 域服务 + agents 注册表（enable/disable 只通过 ctx.get 惰性取用） ────
   const agents = [];
@@ -297,6 +414,31 @@ async function main() {
   // 「全局工具被摘」，测不到本插件真正依赖的那条继承语义。
   root.plugin(dshSkill.SkillRegistry ?? dshSkill.default, {});
   await tick();
+  // ── workingDirectory：**测试替身**，不是官方实现 ──────────────────────────────────
+  //
+  // `tool-skill` 从 0.2.2-rc.5 起 inject 里多了 `workingDirectory`
+  // （实测 `require('@deepseek-ai/dsh-tool-skill').inject` = ["agents","tools","skills","workingDirectory"]），
+  // 少了它插件**根本不激活**：skill 工具不存在 → 技能目录不注入。症状与「可见性判据失效」完全一样，
+  // 根因却是缺一个服务。
+  //
+  // 为什么用替身而不是挂官方 `dsh-working-directory`：它自己的 inject 是
+  // `["fs","sessionProjections","systemPrompt"]`（`dsh-working-directory/lib/index.js:31-35`），
+  // 还得再挂 fs 与 sessionProjections 两个真服务，并把 agent 的 `session` 头字段
+  // （`ensure()` 读 `agent.session.header.cwd`、`this.get(agent.session)`）造出来 ——
+  // 那是把整条会话存储搬进测试，与本文件要证明的六件事（工具面/段遮蔽/提示词同构）无关。
+  //
+  // 替身只实现被用到的那个方法：`ensure(agent, signal) → 绝对路径`。**这不是放松判据**：
+  // 本文件断言的是「skill 工具可见 ⇔ 目录注入」，而那条判据在 tool-skill 里由
+  // `ctx.tools.get(skillTool.name, agent) === skillTool` 决定（`dsh-tool-skill/lib/index.js:936`），
+  // workingDirectory 只提供 cwd 参数，不参与可见性。所以替身不会让那几条断言变成假绿灯 ——
+  // 它们仍然由真实的 tools 收窄语义驱动。
+  const fakeWorkingDirectory = {
+    ensure: () => PLUGIN_DIR,
+    get: () => PLUGIN_DIR,
+    change: async () => PLUGIN_DIR,
+  };
+  preset.ctx.provide('workingDirectory', fakeWorkingDirectory);
+  await tick();
   preset.ctx.plugin(skillFs, {
     dshHome: tempHome,
     agentsHome: path.join(skillFixture, 'agents'),
@@ -308,6 +450,11 @@ async function main() {
     watch: false,
   });
   await tick();
+  if (preset.ctx.get('workingDirectory') === undefined) {
+    console.error('[integration-test] workingDirectory 服务没起来 —— tool-skill 的 inject 不满足，'
+      + '后面所有技能相关断言都会以「skill 工具不存在」的形式假红。');
+    process.exit(2);
+  }
   preset.ctx.plugin(toolSkill, {});
   await tick();
   await tick();
@@ -404,7 +551,7 @@ async function main() {
   });
 
   // ── 2) 队员自己的团队工具子集 ──────────────────────────────────────────────
-  check('队员只拿到 MEMBER_TEAM_TOOL_NAMES 那 9 个团队工具（继承面同名的那份被遮蔽）', () => {
+  check('队员只拿到 MEMBER_TEAM_TOOL_NAMES 那 10 个团队工具（继承面同名的那份被遮蔽）', () => {
     const missing = roster.MEMBER_TEAM_TOOL_NAMES.filter((name) => !scoutTools.includes(name));
     if (missing.length > 0) return `队员缺团队工具：${missing.join(', ')}`;
     const extra = roster.TEAM_TOOL_NAMES
@@ -553,9 +700,15 @@ async function main() {
       // 真正的断言：这一版的队员身上必须有拦截守卫，且它认得出 subagent。
       // guardReason 的 agent 参数是**作用域 key**（dsh-tools/lib/index.js:2932 直接把它喂给
       // chainLayers(exec.agent)），不是 agent 对象 —— 传对象会静默变成 undefined（台架实测）。
-      const reason = root.get('tools').guardReason({ name: 'subagent', agent: KEY.scout });
+      // 两代宿主两个方法名：旧宿主 `tools.guardReason(exec)`；0.2.2-rc.1 起官方改名
+      // `tools.checkGuards(exec)`（`dsh-tools/lib/index.js:657`，返回 `{reason}` 或 undefined）。
+      // 判据完全相同：**执行前**统一判定，own 层躲不过。
+      const api = root.get('tools');
+      const reason = typeof api.checkGuards === 'function'
+        ? (api.checkGuards({ name: 'subagent', agent: KEY.scout }) || {}).reason
+        : api.guardReason({ name: 'subagent', agent: KEY.scout });
       if (typeof reason !== 'string' || !reason.includes('subagent')) {
-        return 'own 层的 subagent 没有被守卫拦住（guardReason=' + String(reason) + '）：队员能调用一个策略上不给它的工具';
+        return 'own 层的 subagent 没有被守卫拦住（reason=' + String(reason) + '）：队员能调用一个策略上不给它的工具';
       }
       return true;
     } finally {
@@ -886,6 +1039,34 @@ async function main() {
   // 让「已注册路由」这条断言随机失败（本轮加了一条 await 就复现了，症状是
   // 「没有注册 /zws-dispatch-agent-team/api，已注册：[]」，而 apply 其实完全正常）。
   // 现在显式 await 它：既消除偶发，也让「apply 真的跑完」成为一条有保证的前提。
+  // ── 假 loader 服务：呈现档 executor 预热的唯一正路 ───────────────────────────────
+  //
+  // `runtime.warmExecutorModules` 在插件激活期用 `ctx.get('loader').import(name)` 预热两个
+  // executor 包（`lib/runtime.js` 的注释：这两个包只在宿主 app.asar 闭包里，
+  // 磁盘 require 从插件目录解析不到，只有宿主 Loader 那条路能拿到）。
+  // 台架没有 loader 服务 → 预热直接降级 → `declareMemberMode` 走「executor 模块没有预热成功」
+  // → 队员拿不到 ptc 档。症状是「批量档没声明上」，根因是**台架缺一个服务**，不是插件坏了。
+  //
+  // 这里补的就是官方那条解析路径：用 dsh-tools 的解析口（与宿主同源）把两个包 import 出来。
+  // 只实现 `import`（预热只用这一个方法），其余方法不造 —— 造了就等于自造接口。
+  if (root.get('loader') === undefined) {
+    const { createRequire } = require('node:module');
+    const fromToolsForLoader = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
+    root.plugin({
+      name: 'fake-host-loader',
+      apply(ctx) {
+        ctx.provide('loader', {
+          import: async (name) => fromToolsForLoader(name),
+        });
+      },
+    });
+    await tick();
+    if (root.get('loader') === undefined) {
+      console.error('[integration-test] 假 loader 没起来：ctx.provide 语义变了。');
+      process.exit(2);
+    }
+  }
+
   await indexModule.apply(loaderLikeCtx(root, ['webServer']), {});
   await tick();
   await tick();
@@ -1824,13 +2005,16 @@ async function main() {
       process.exit(2);
     }
 
-    const wireOf = (scopeKey) => root.get('tools').wireSchemas(scopeKey);
-
     // 纯 ptc 的对照组合：一份 preset 作用域声明 ptc，一名队员挂在它下面。
     const ptcStandKey = { name: 'stand-ptc-presentation' };
     const ptcStandScope = createScope(root, ptcStandKey);
     ptcStandScope.ctx.get('tools').register(syntheticTool('stand_native_tool'));
-    ptcStandScope.ctx.get('tools').presentAs('ptc');
+    presentation.declare(ptcStandScope.ctx, 'ptc');
+    // ⚠️ 必须 await：新宿主上 declare 是 `ctx.plugin(executor)`，cordis 的 fiber 是**异步**激活的。
+    // 不 tick 就断言 = 在 executor 还没选中时读 wire，读到的是继承来的 native 档（实测症状：
+    // 「ptc 档没把工具裁成一个：stand_native_tool, mate_own_tool」）。
+    // 旧宿主 presentAs 是同步写 layer，tick 对它无害。
+    await tick();
     const mateFKey = { name: 'stand-member-f' };
     const mateFScope = createScope(root, mateFKey, { parent: ptcStandKey });
     mateFScope.ctx.get('tools').register(syntheticTool('mate_own_tool'));
@@ -1841,8 +2025,26 @@ async function main() {
       return true;
     });
 
+    // both 档的落地方式取决于宿主代别：旧宿主 presentAs('both') 直接可声明；
+    // 新宿主（0.2.2-rc.1+）官方**删了 both**，只剩 native / ptc 二选一。
+    // 所以这一组断言按实际能力分叉，**不许**在 both 不存在时假装通过 —— 那样闸门就变成了恒真。
+    // 声明要在 check **外面**做，并且 await：新宿主上 declare 是 `ctx.plugin(executor)`（异步 fiber），
+    // 不 tick 就断言会读到上一步的档位。
+    const fDecl = presentation.declare(mateFScope.ctx, 'both');
+    const bothAvailable = fDecl !== 'unavailable';
+    await tick();
+
     check('在队员自己那一层声明 both：原生工具全部回来，run_code 也留着', () => {
-      mateFScope.ctx.get('tools').presentAs('both');
+      if (!bothAvailable) {
+        // 新宿主：官方已删除 both（Config.mode=z.never()，presentAs 整体移除）。
+        // 判据改成「这一代宿主确实没有 both」—— 也就是 ptc 档仍然只剩 run_code，
+        // 证明我们不是因为写错代码才拿不到 both。
+        const names = wireOf(mateFKey).knownNames;
+        if (names.length !== 1 || names[0] !== 'run_code') {
+          return '新宿主上 both 不存在，但继承来的 ptc 档也没生效（wire=' + names.join(', ') + '）';
+        }
+        return true;
+      }
       const names = wireOf(mateFKey).knownNames;
       if (!names.includes('run_code')) return 'both 档丢了 run_code（批量能力就没了）：' + names.join(', ');
       if (!names.includes('stand_native_tool')) return 'both 档没把继承面的工具放回来：' + names.join(', ');
@@ -1859,12 +2061,14 @@ async function main() {
       // 判据取它**独有**的片段；别拿报错文案里的 'callable directly' 当钥匙（第一版就是这么写错的，
       // 症状是「正向断言假通过 + 负对照报空转」）。
       const PTC_ONLY = 'is the only tool you can call directly';
-      if (bothPrompt.includes(PTC_ONLY)) return 'both 档的提示词里出现了 ptc-only 那句：模型会被它误导';
       if (!ptcPrompt.includes(PTC_ONLY)) return '负对照不成立：ptc 档里也没有那句，本条断言是空转的';
+      if (!bothAvailable) return true; // 新宿主没有 both 档，这一条无从判；负对照已立住
+      if (bothPrompt.includes(PTC_ONLY)) return 'both 档的提示词里出现了 ptc-only 那句：模型会被它误导';
       return true;
     });
 
     check('both 档仍然拿到 SDK 段（程序内 tools.x() 的说明书，批量能力靠它）', () => {
+      if (!bothAvailable) return true; // 新宿主没有 both 档
       if (!bothPrompt.includes('mate_own_tool') && !bothPrompt.includes('run_code')) {
         return 'both 档的提示词里没有 SDK/工具声明：' + bothPrompt.slice(0, 200);
       }
@@ -1958,9 +2162,14 @@ async function main() {
     });
     const hNotes = runtime.notes().join('\n');
     check('这一档的声明在安装记录里留了痕（用户/Lead 能看见队员本次是什么档）', () => {
-      // 2026-10-21：回执分档位写（native 与 ptc 各一句），所以判「本层同步声明」这个共同片段。
-      if (!hNotes.includes('已在本层同步声明')) return '安装记录里没有那条声明回执：' + hNotes.slice(-300);
-      if (!hNotes.includes('原生档已在本层同步声明')) return '回执没说是哪一档（batch:false 应是 native）：' + hNotes.slice(-300);
+      // 两代宿主的回执措辞不同，但都必须**在本层**落地并点名档位：
+      //   旧宿主 presentAs：'原生档已在本层同步声明（native，旧宿主 presentAs 口）…'
+      //   新宿主 executor：  '原生档已在本层挂 native executor（0.2.2 呈现档机制）…'
+      // 判据取共同语义「在本层」+「原生档」+「native」，不钉某一句原文 ——
+      // 钉原文会在换代时把一条**正常**的回执判成失败（本轮实测：只差一个词就红了）。
+      const declaredHere = hNotes.includes('已在本层同步声明') || hNotes.includes('已在本层挂 native executor');
+      if (!declaredHere) return '安装记录里没有那条「在本层声明」的回执：' + hNotes.slice(-300);
+      if (!hNotes.includes('原生档')) return '回执没说是哪一档（batch:false 应是 native）：' + hNotes.slice(-300);
       return true;
     });
 
@@ -1994,8 +2203,8 @@ async function main() {
       scope.ctx.get('tools').register(syntheticTool('ops_grep'));
       scope.ctx.get('tools').register(syntheticTool('ops_batch'));
     }
-    opsBothScope.ctx.get('tools').presentAs('both');
-    opsPtcScope.ctx.get('tools').presentAs('ptc');
+    presentation.declare(opsBothScope.ctx, 'both');
+    presentation.declare(opsPtcScope.ctx, 'ptc');
     await tick();
 
     const asmNative = await root.get('systemPrompt').assemble({ scope: opsNativeKey });
@@ -2013,21 +2222,32 @@ async function main() {
     // 所以「拿得到 ops_batch/ops_result」这件事只能靠把角色配成纯 PTC 档来达成 ——
     // 下面这两条先钉住宿主侧的事实，产品侧的杠杆由 §7.11 末尾那两条真安装路径断言负责。
     check('三档装配事实（原版 PTC 门的判据来源）：ptc 只剩 run_code+非空 PTC_ONLY 段；both 是全部+run_code+SDK 段', () => {
+      // native 与 ptc 两档两代宿主都有，判据不变。
       if (hasTool(asmNative, 'run_code')) return 'native 档不该有 run_code：' + asmNative.tools.map((tool) => tool.name).join(', ');
       if (!hasTool(asmNative, 'ops_grep')) return 'native 档看不到自己层里的 ops_grep';
+      if (asmPtc.tools.length !== 1 || !hasTool(asmPtc, 'run_code')) return 'ptc 档没裁成一个 run_code：' + asmPtc.tools.map((tool) => tool.name).join(', ');
+      if (sectionState(asmPtc, 'tools:ptc-only') !== 'non-empty') return 'ptc 档的 PTC_ONLY 段是空的：原版门的另一半判据不成立';
+      // both 档：旧宿主有；0.2.2-rc.1 起官方删除（presentAs/mode 整体移除）。
+      // 没有 both 时**不许**假装通过：改成判「这一代确实没有 both」——
+      // opsBothScope 没声明成功，于是它继承 root 的 native，装配里就不该出现 run_code。
+      if (!BOTH_MODE_AVAILABLE) {
+        if (hasTool(asmBoth, 'run_code')) {
+          return '这一代宿主没有 both 档，但 both 作用域里出现了 run_code：说明它是从别处漏进来的';
+        }
+        if (!hasTool(asmBoth, 'ops_grep')) return 'both 作用域丢了 ops_grep（它应当按 native 继承）';
+        return true;
+      }
       if (!hasTool(asmBoth, 'run_code')) return 'both 档没有 run_code：批量能力无从谈起';
       if (!hasTool(asmBoth, 'ops_grep')) return 'both 档丢了 ops_grep（presentAs(both) 把工具挡掉了？）';
       if (asmBoth.tools.length < 3) return 'both 档的工具数不像「全部 + run_code」：' + asmBoth.tools.length;
       if (sectionState(asmBoth, 'tools:sdk') !== 'non-empty') return 'both 档没有非空 tools:sdk 段：' + sectionState(asmBoth, 'tools:sdk');
       if (sectionState(asmBoth, 'tools:ptc-only') === 'non-empty') return 'both 档出现了非空 PTC_ONLY 段（模型会被教成只能直调 run_code）';
-      if (asmPtc.tools.length !== 1 || !hasTool(asmPtc, 'run_code')) return 'ptc 档没裁成一个 run_code：' + asmPtc.tools.map((tool) => tool.name).join(', ');
-      if (sectionState(asmPtc, 'tools:ptc-only') !== 'non-empty') return 'ptc 档的 PTC_ONLY 段是空的：原版门的另一半判据不成立';
       return true;
     });
     check('ptc 档下 ops_* 仍在 view 里（程序内可调用），只是不进 wire（不送给模型）', () => {
       const visible = [...root.get('tools').view(opsPtcKey).visible.keys()];
       if (!visible.includes('ops_grep')) return 'ptc 档的 view 里没有 ops_grep：run_code 程序里调不到它，适配的前提不成立';
-      const wire = root.get('tools').wireSchemas(opsPtcKey).knownNames;
+      const wire = wireOf(opsPtcKey).knownNames;
       if (wire.includes('ops_grep')) return 'ptc 档的 wire 里出现了 ops_grep：与官方裁工具语义不符';
       return true;
     });
@@ -2208,7 +2428,7 @@ async function main() {
     joinOrRebind(matePtcAgent.ctx, 'dispatch-mode');
     root.emit('agent/created', { agent: matePtcAgent });
     await tick(); await tick(); await tick();
-    const ptcOnlyWire = root.get('tools').wireSchemas(matePtcKey).knownNames;
+    const ptcOnlyWire = wireOf(matePtcKey).knownNames;
 
     await runtime.saveConfig(root, {
       version: roster.CONFIG_VERSION,
@@ -2223,7 +2443,7 @@ async function main() {
     joinOrRebind(mateBothAgent.ctx, 'dispatch-mode');
     root.emit('agent/created', { agent: mateBothAgent });
     await tick(); await tick(); await tick();
-    const ptcBatchWire = root.get('tools').wireSchemas(mateBothKey).knownNames;
+    const ptcBatchWire = wireOf(mateBothKey).knownNames;
     await runtime.saveConfig(root, { version: roster.CONFIG_VERSION, roles: {} });
 
     // 判据（2026-10-16 改）：这一档的诚实语义是「本包**不**把它声明成 both」，而不是「wire 里没有

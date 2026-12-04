@@ -118,7 +118,7 @@ export const MEMBER_PERSONA_PIN;          // 钉给队员的那一句 persona：
 // 以下 4 个是 2026-09-30 起的既有导出（工具名与 Lead 名单的真值都在这里）：
 export const WAKE_TOOL_NAME;              // 'wake_teammate'（Lead 专属）
 export const REPORT_TOOL_NAME;            // 'report_result'（队员专用）
-export const LEAD_TEAM_TOOL_NAMES;        // Lead 的安装名单（官方九个 + 本插件为 Lead 加的两个）
+export const LEAD_TEAM_TOOL_NAMES;        // Lead 的安装名单（官方九个 + 本插件为 Lead 加的三个：wake_teammate / broadcast_message / handoff_evidence）
 export const OFFICIAL_TEAM_POLICY_SECTION;// 官方 team:policy 段名（preset 作用域遮蔽它）
 export const TOOLS_REMOVED_IN_RC3;        // rc.3 已删除的官方工具名（'spawn_teammate'）—— TEAM_TOOL_NAMES 不再是官方的镜像
 // 注意：以下 5 个为 2026-10-04 新增（§8 三条建议落地）：
@@ -588,7 +588,7 @@ export async function leadForSession(ctx, sessionId); // 上面几个共用的�
    - **清空**被摘掉工具的用法段（`TEAMMATE_SECTION_MUTES`：`tool:goal` / `tool:workflow`，同名空段遮蔽）
    - **收窄继承面工具** `ctx.tools.restrict({ deny: [name] })`，逐个名字 try/catch（`TEAMMATE_TOOL_DENY`）
      —— **`skill` 故意不在名单里**（见 §3.4）
-   - 只有 **9 个**团队工具（`MEMBER_TEAM_TOOL_NAMES`；= 官方九个去掉 `spawn_teammate` / `interrupt_agent`，再加队员专用的 `report_result` 与 `ask_lead`）
+   - 只有 **10 个**团队工具（`MEMBER_TEAM_TOOL_NAMES`；= 官方九个去掉 `spawn_teammate` / `interrupt_agent`，再加队员专用的 `report_result` / `ask_lead` / `handoff_evidence`）
    - **模型/强度覆盖**（见 §3.2）
    - 另外尽力注册一个**同名空段** `dispatch:playbook`（order 1、text `''`）来遮蔽 preset 层的
      Lead 方法论段；**如果注册抛错就吞掉并记 diagnostic**，不要因此让 enable 失败。
