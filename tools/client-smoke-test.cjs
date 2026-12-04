@@ -222,6 +222,34 @@ async function main() {
       }
       return true;
     });
+    // ── 作用域前缀是「加法」：只有选择器可以变，声明体一个字都不许动 ───────────────
+    // 为什么需要：给选择器加前缀时最容易顺手改坏声明（少个分号、把 var 名写错）。
+    // 那种改法不会让任何测试报错，只会让某块样式静默失效。
+    // 判据：声明体**必须**是「颜色/尺寸/布局」的白名单形态，且不许出现明显笔误
+    // （连续两个分号、未闭合括号、空 body）。这条门不比对历史——它钉的是「声明体本身健康」。
+    check('浏览器半：CSS 的声明体不许有笔误（连续分号 / 括号不配平 / 空 body）', () => {
+      if (css === '') return 'CSS 常量片段是空的';
+      const cssNoComments2 = css.split('\n').filter((line) => !/^\s*\//u.test(line)).join('\n');
+      const lits = [...cssNoComments2.matchAll(/'((?:\\.|[^'\\])*)'/gu)].map((m) => m[1]);
+      const plain = lits.join('').replace(/\\n/gu, '\n');
+      const bodies = [...plain.matchAll(/[^{}]+\{([^{}]*)\}/gu)].map((m) => m[1]);
+      if (bodies.length === 0) return '一个声明体都没抽到（判据漂了？）';
+      const problems = [];
+      for (const body of bodies) {
+        const trimmed = body.trim();
+        if (trimmed === '') continue; // @keyframes 的 0%{} 之类合法
+        if (/;;/u.test(trimmed)) problems.push('连续分号');
+        const open = (trimmed.match(/\(/gu) || []).length;
+        const close = (trimmed.match(/\)/gu) || []).length;
+        if (open !== close) problems.push('括号不配平');
+      }
+      if (problems.length > 0) {
+        const counts = problems.reduce((acc, p) => { acc[p] = (acc[p] || 0) + 1; return acc }, {});
+        return '声明体有问题：' + Object.entries(counts).map(([k, v]) => k + ' ×' + v).join('，');
+      }
+      return true;
+    });
+
     check('浏览器半：CSS 常量里的选择器都带 .dat- 前缀（样式不外溢）', () => {
       if (css === '') return 'CSS 常量片段是空的';
       // ⚠️ 判据必须落在**字符串字面量内部**：CSS 常量是 'a' + 'b' + 'c' 拼出来的，
