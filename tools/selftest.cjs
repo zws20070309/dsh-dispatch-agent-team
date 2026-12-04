@@ -4465,6 +4465,80 @@ function functionBodyOf(source, needle) {
     assert.equal(ok.logs[0].note, '第 3 段是失败点');
   });
 
+  await check('placeholderMarker：只认**明确自述**的占位词，不猜语义（宁可漏判也不误判真跑过的）', () => {
+    // 依据（2026-12-04 真机 session-0c11603e）：Lead 自己发的取证包里 commands[].output 写的是
+    // 「（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=…」——它没跑过。
+    // verify 在 report_result.unresolved 里当场识破，但那花掉它一整轮去分辨真假。
+    // 判据刻意保守：误判（把真跑过的判成占位）会让真干活的人被要求重跑，比漏判更贵。
+    assert.equal(roster.placeholderMarker('（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=v24.14.1'), '预期回显');
+    assert.equal(roster.placeholderMarker('示例输出：待补'), '示例输出', '先命中哪个就返回哪个（顺序即优先级）');
+    assert.equal(roster.placeholderMarker('TODO 等它跑完再填'), 'TODO');
+    // 真实回显必须**一个都不命中** —— 这是这条闸门最重要的一半。
+    for (const real of [
+      'NODE_VERSION=v24.14.1\nCURRENT_TIME_ISO=2026-12-04T10:24:03.446Z\nCALC_RESULT=42\nEXIT_CODE=0',
+      '41 行；log:40 SHA256 = a1b0e6a9…（四方一致）',
+      'ASSERT FAILED: expected 42, got 40',
+      'Get-FileHash → A1B0E6A9881ECC1DF5D034841C678DA287472264DCAF207C79D3A0560B70426E',
+    ]) {
+      assert.equal(roster.placeholderMarker(real), '', '真实回显被误判成占位了（这会让真跑过的人被要求重跑）：' + real.slice(0, 60));
+    }
+    assert.equal(roster.placeholderMarker(''), '', '空串不是占位');
+    assert.equal(roster.placeholderMarker(undefined), '', '非字符串不许抛，返回空串');
+  });
+
+  await check('formatHandoff：占位条目必须当场标出来，且计数写在正文里（不许静默通过）', () => {
+    const mixed = handoffTools.formatHandoff({
+      fromName: 'lead',
+      summary: '验收框架',
+      claims: ['c1'],
+      commands: [
+        { command: 'node x.mjs', output: '（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=v24.14.1' },
+        { command: 'Get-Content y.log', output: '28 lines, EXIT_CODE=0' },
+      ],
+      logs: [],
+      concerns: [],
+    });
+    assert.ok(mixed.includes('自称占位'), '占位条目没有被标出来：' + mixed.slice(0, 300));
+    assert.ok(mixed.includes('1/2'), '没有给出占位计数（发件人看不出严重程度）：' + mixed.slice(0, 400));
+    // 全真回显时**不许**出现任何占位字样（否则真干活的人被冤枉）。
+    const clean = handoffTools.formatHandoff({
+      fromName: 'builder',
+      summary: 's',
+      claims: ['c'],
+      commands: [{ command: 'node --test', output: '5 passed' }],
+      logs: [],
+      concerns: [],
+    });
+    assert.ok(!clean.includes('占位'), '真实回显被判成占位了：' + clean.slice(0, 300));
+  });
+
+  await check('reportHead：只回头行与未决项，不回灌发件人自己刚写的正文（真机 6,922 字符浪费）', () => {
+    // 依据（2026-12-04 真机 session-0c11603e 的 builder 子会话）：4 次 report_result 的
+    // report 字段共 6,922 字符，占该会话我方工具字符量的 17%，而内容全是它自己刚写进参数里的。
+    // 保留头行（证明投给谁、绑哪条任务）与未决项（它还要处理的动作）。
+    const full = handoffTools.formatReport('builder', handoffTools.validateReport({
+      status: 'completed',
+      summary: '做了 X',
+      evidence: ['e1', 'e2', 'e3'],
+      acceptance: 'node --test → 5 passed',
+      unresolved: ['u1'],
+      changed_files: ['a.js'],
+    }), 'task-1');
+    const head = handoffTools.reportHead(full);
+    assert.ok(head.startsWith('【report_result】builder · completed · 任务 task-1'), '头行丢了（看不出投给谁、绑哪条任务）：' + head);
+    assert.ok(head.includes('u1'), '未决项丢了 —— 那是它接下来还要处理的动作：' + head);
+    assert.ok(!head.includes('e1'), '证据正文仍被回灌（发件人手里本来就有）：' + head);
+    assert.ok(!head.includes('a.js'), '改动文件仍被回灌：' + head);
+    assert.ok(head.length < full.length / 2, '压缩无效：full=' + full.length + ' head=' + head.length);
+    // 没有未决项时也要给出「无」——不能让模型以为漏了一段。
+    const none = handoffTools.reportHead(handoffTools.formatReport('v', handoffTools.validateReport({
+      status: 'completed', summary: 's', evidence: ['e'], acceptance: 'ran it', unresolved: [], changed_files: [],
+    }), undefined));
+    assert.ok(none.includes('未决项：无'), '没有未决项时没写明「无」：' + none);
+    assert.equal(handoffTools.reportHead(''), '', '空输入不许抛');
+    assert.equal(handoffTools.reportHead(undefined), '', '非字符串不许抛');
+  });
+
   await check('formatHandoff：正文含分节标题、逐条编号、且每条命令的输出原样带出去', () => {
     const text = handoffTools.formatHandoff({
       fromName: 'builder-2',
@@ -5499,7 +5573,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2296-2030）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2357-2361）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,

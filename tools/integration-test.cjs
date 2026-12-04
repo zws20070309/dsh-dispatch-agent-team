@@ -471,7 +471,7 @@ async function main() {
   // ── 2.5) skill：队员能调，且「工具可见性 ↔ 技能目录」绑定（2026-10-07 新增）──────
   //
   // 为什么要有这一组：`skill` 是 preset 行带来的工具（presets/dispatch-mode.patch.yml:142-146），
-  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:990），所以队员天然保留它 ——
+  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1032），所以队员天然保留它 ——
   // 于是「队员能不能用 skill」这件事**没有任何闸门**。谁哪天把 skill 加进 deny 名单，队员会
   // 同时失去工具**和**技能目录，而插件照常加载、/team 照常可用、配置页照常渲染：与 2026-10-07
   // 修掉的「/team 静默拒收附件」是同一类失效模式（坏了不报，只是能力没了）。
@@ -3159,6 +3159,56 @@ async function main() {
       return true;
     });
   })();
+  await (async () => {
+    // 占位回执必须从**真实工具路径**回到发件人（2026-12-04 真机 session-0c11603e）。
+    // 真机事实：Lead 自己发的取证包里 commands[].output 写的是「（Lead 侧预期回显…）」，
+    // 它没跑过；verify 在 report_result.unresolved 里当场识破，但花掉一整轮去分辨真假。
+    // 这条验的是「工具自己会发现并当场告诉发件人」，不是文案。
+    handoffSent.length = 0;
+    const result = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '验收框架（未真跑）',
+        claims: ['c1'],
+        commands: [
+          { command: 'node x.mjs', output: '（Lead 侧预期回显，verify 需自己重跑核对）NODE_VERSION=v24.14.1' },
+          { command: 'Get-Content y.log', output: '28 lines, EXIT_CODE=0' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：自称占位的 output 必须当场回执给发件人（工具验不了真假，但认得自称）', () => {
+      if (result.accepted !== true) return JSON.stringify(result);
+      if (result.placeholderCommands !== 1) return 'placeholderCommands=' + String(result.placeholderCommands) + '，期望 1';
+      const notes = Array.isArray(result.diagnostics) ? result.diagnostics : [];
+      if (!notes.some((item) => typeof item === 'string' && item.includes('占位'))) {
+        return '没有给出发件人可见的提醒：' + JSON.stringify(result.diagnostics);
+      }
+      // 投递正文里也要标出来 —— 审查者要能一眼跳过，不浪费复算。
+      const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
+      if (!text.includes('自称占位')) return '投递正文里没有标记占位条目：' + text.slice(0, 200);
+      if (!text.includes('1/2')) return '投递正文里没有占位计数：' + text.slice(0, 300);
+      return true;
+    });
+    // 反向：全真回显时不许出现任何占位字样（否则真干活的人被冤枉）。
+    handoffSent.length = 0;
+    const clean = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '真跑过',
+        claims: ['c1'],
+        commands: [{ command: 'node --test', output: '5 passed' }],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：真实回显不许被判成占位（误判会让真跑过的人被要求重跑）', () => {
+      if (clean.placeholderCommands !== undefined) return '真实回显被标了占位：' + String(clean.placeholderCommands);
+      const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
+      if (text.includes('占位')) return '投递正文里出现了占位字样：' + text.slice(0, 200);
+      return true;
+    });
+  })();
+
   await (async () => {
     // 拼错名字必须**在这里**被拒，并列出可用队友 —— 不许被官方当成会话 id 混过去。
     let error;

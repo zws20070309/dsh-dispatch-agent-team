@@ -127,6 +127,13 @@ export const ASK_LEAD_TOOL_NAME;          // 'ask_lead'（队员专用）
 // 2026-12-04 新增（用户需求：队员之间直接发消息，且要能"直捣黄龙"）：
 export const HANDOFF_TOOL_NAME;           // 'handoff_evidence'（两侧都有：队员→队员 / Lead→审查者）
 export const HANDOFF_LIMITS;              // 该工具每个字段的上限（与 REPORT_LIMITS 同口径，防整段日志灌入）
+export function placeholderMarker(output); // -> 命中的自述词 | ''。识别「这条 output 是占位不是实证」。
+                                          //    2026-12-04 真机 session-0c11603e：Lead 自己发的取证包里
+                                          //    commands[].output 写着「（Lead 侧预期回显，verify 需自己重跑核对）…」
+                                          //    —— 它没跑过。verify 在 report_result.unresolved 里当场识破，
+                                          //    但那花掉它一整轮去分辨真假。工具没有执行权、验不了真假，
+                                          //    但能认**自称**：命中就把该条标成占位，发件人当场看到提醒，
+                                          //    审查者能直接跳过、不浪费复算。纯函数，selftest 直测。
                                           // 依据：官方 sendMessage 本来就允许队员互发（subagents.sendMessage 只拒
                                           // 发给自己，不要求发件人是祖先），卡住的是 list_agents 的树根解析
                                           // —— 已于同日修（team-api.listMembers 内部归一到 rootOf）。
@@ -625,7 +632,7 @@ provider/adapter 集合），并为每个 provider/model 调 `ctx.llm.resolveMod
 两条官方事实（对着装机 0.2.0-rc.2 复核）：
 
 1. `skill` 工具由 preset 行带来（`presets/dispatch-mode.patch.yml:142-146` 的
-   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:990`）。
+   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:1032`）。
    注意 `lib/tools.js:$ln-987` 的 `include` 名单只过滤**本插件自己那 15 个团队工具**
    （注释原话：「名单外的工具连 schema 都不注册」），**不动** preset 继承来的工具面。
 2. 目录注入在 `dsh-tool-skill/lib/index.js:203-236`：挂在 `agent/pre-step` 上，注入一条
