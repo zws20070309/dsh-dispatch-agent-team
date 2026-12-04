@@ -2976,6 +2976,34 @@ async function main() {
     return true;
   });
 
+  // schema 编译契约：嵌套 items 的 required 必须真的变成 required 数组。
+  // 依据（2026-12-04 用宿主真 defineTool 实测，不是推测）：
+  //   作者只写 `required: true`（每属性一个）；编译器把它收成 object.required: string[]。
+  //   嵌套 items.properties 同理 —— 实测编译结果 commands.items.required = ["command","output"]。
+  //   写错（用数组形式或漏写）**不会报错**，只是模型侧少一道必填约束。
+  check('handoff_evidence：嵌套 items 的 required 必须真的编译成 required 数组', () => {
+    if (handoffTool === undefined) return '没有 handoff_evidence 可查';
+    const params = handoffTool.parameters;
+    if (params === null || typeof params !== 'object') return 'parameters 不是对象';
+    const topRequired = Array.isArray(params.required) ? params.required : [];
+    for (const key of ['target', 'summary']) {
+      if (!topRequired.includes(key)) return '顶层 required 缺 ' + key + '：' + JSON.stringify(topRequired);
+    }
+    const commandsItems = params.properties === undefined ? undefined : params.properties.commands === undefined ? undefined : params.properties.commands.items;
+    if (commandsItems === null || commandsItems === undefined || typeof commandsItems !== 'object') return 'commands.items 缺失';
+    const cmdRequired = Array.isArray(commandsItems.required) ? commandsItems.required : [];
+    for (const key of ['command', 'output']) {
+      if (!cmdRequired.includes(key)) {
+        return 'commands.items.required 缺 ' + key + '（模型可只给一半，等于「我说我跑了」）：' + JSON.stringify(cmdRequired);
+      }
+    }
+    if (commandsItems.additionalProperties !== false) return 'commands.items 没有 additionalProperties:false';
+    const logsItems = params.properties === undefined ? undefined : params.properties.logs === undefined ? undefined : params.properties.logs.items;
+    const logRequired = logsItems !== null && logsItems !== undefined && Array.isArray(logsItems.required) ? logsItems.required : [];
+    if (!logRequired.includes('path')) return 'logs.items.required 缺 path：' + JSON.stringify(logRequired);
+    return true;
+  });
+
   // ⚠️ sentMessages 是**多个门共享**的账（report_result 的门数它、broadcast 的门也数它）。
   // 所以这里**另造一份域服务**（同一个 fixture，只是自己的 sentMessages），而不是给共享数组
   // 打 push 补丁 —— 猴补丁第一版跑通了，但它会悄悄改变其它门的观测量，是给后人埋雷。
