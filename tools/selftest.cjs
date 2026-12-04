@@ -1160,7 +1160,7 @@ function functionBodyOf(source, needle) {
     ]);
     assert.equal(typeof one, 'string', '单个队员且没有 model 时必须提示（越需要解释越不能沉默）');
     assert.ok(!one.includes('1 名队员**全部**'), '单数档出现了「1 名队员全部」这种病句：' + one.slice(0, 120));
-    assert.ok(one.includes('唯一这名队员'), '单人档必须说清「就这一个人」，而不是套用复数的「全部」：' + one.slice(0, 120));
+    assert.ok(one.includes('唯一的这名队员'), '单人档必须说清「就这一个人」，而不是套用复数的「全部」：' + one.slice(0, 120));
     // 复数档仍要说「全部」（那是准确的）。
     const many = roster.modelCoverageNote([
       { target: 'lead', role: 'lead', status: 'running', diagnostics: [] },
@@ -1168,6 +1168,14 @@ function functionBodyOf(source, needle) {
       { target: 'b', role: 'teammate', status: 'inactive', diagnostics: [] },
     ]);
     assert.ok(many.includes('2 名队员**全部**'), '复数档必须说「全部」：' + many.slice(0, 120));
+    // ③ 前缀与正文不许自相矛盾（第十二轮实测）：前缀原来是「部分队员没有 model 字段：」，
+    // 而全员无这一档正文写「当前 12 名队员**全部**还没有」—— 「部分…全部…」读起来像病句。
+    for (const [label, note] of [['单人', one], ['复数', many]]) {
+      assert.ok(!(note.includes('部分') && note.includes('**全部**')), label + '档出现「部分…全部」自相矛盾：' + note.slice(0, 100));
+    }
+    // 三档都必须以**同一个**去重锚点开头（attachToLead 靠 startsWith 判「说过没有」）。
+    assert.ok(one.startsWith(roster.MODEL_UNOBSERVED_PREFIX), '单人档没以锚点开头（去重会失效）');
+    assert.ok(many.startsWith(roster.MODEL_UNOBSERVED_PREFIX), '复数档没以锚点开头（去重会失效）');
   });
   await check('model 覆盖说明：全员无 model 也必须有提示（真机第十一轮从 list_agents 形状挖出）', () => {
     // 真机事实（session-0c11603e 第十一轮 seq=2240）：11 名队员里 1 个有 model、10 个没有，
