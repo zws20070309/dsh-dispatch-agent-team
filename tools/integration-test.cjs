@@ -2965,6 +2965,33 @@ async function main() {
     return true;
   });
 
+  // ── 名字表 ↔ 实际产出的定义必须一一对应（防「装了但少一个」的静默失效）──────────
+  // 为什么需要：installTeamTools 用 `include` 名字表过滤，而 teamToolDefinitions 里
+  // 每个名字要**真的有一段 defineTool**。两边一旦对不上（有人往 roster 名单里加了个名字
+  // 却忘了在 tools.js 里实现，或反过来实现改了名），那个工具就**静默不存在** ——
+  // 不报错、不开团失败，只是模型永远看不到它。这类失效最难查。
+  {
+    for (const [label, list] of [
+      ['MEMBER_TEAM_TOOL_NAMES', roster.MEMBER_TEAM_TOOL_NAMES],
+      ['LEAD_TEAM_TOOL_NAMES', roster.LEAD_TEAM_TOOL_NAMES],
+    ]) {
+      const produced = new Set(
+        toolsModule.teamToolDefinitions({ runtime: reportRuntime, agentTeams: reportTeams, include: list })
+          .map((definition) => definition.name),
+      );
+      const missing = list.filter((name) => !produced.has(name));
+      check(`名字表覆盖：${label} 里的每个名字都必须真的产出一个工具定义（否则静默少装）`, () => {
+        if (missing.length > 0) {
+          return `${label} 里这些名字没有对应的 defineTool（工具会静默不存在）：${missing.join(', ')}`;
+        }
+        // 反向也要对：include 给了就必须**只**产出名单内的（多出来的会污染工具面与缓存前缀）
+        const extra = [...produced].filter((name) => !list.includes(name));
+        if (extra.length > 0) return `${label} 之外多产出了：${extra.join(', ')}`;
+        return true;
+      });
+    }
+  }
+
   // ── 队员 → 队员投递取证包（2026-12-04 用户需求）─────────────────────────────────
   // 用**真实的工具定义**跑，不用手搓桩：上面 memberDefinitions 就是生产同一份 teamToolDefinitions。
   const handoffTool = memberDefinitions.find((definition) => definition.name === roster.HANDOFF_TOOL_NAME);
