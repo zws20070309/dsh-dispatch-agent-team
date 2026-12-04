@@ -1,0 +1,33 @@
+{
+  "eventCount": 8,
+  "stats": {
+    "firstTime": 1000,
+    "lastTime": 2000,
+    "lastTurnEndReason": "completed",
+    "openTurns": {},
+    "pressureTokens": 155,
+    "usage": {
+      "uncachedInputTokens": 100,
+      "outputTokens": 20,
+      "cacheReadTokens": 50,
+      "cacheWriteTokens": 5
+    },
+    "usageLast": {
+      "buckets": {
+        "uncachedInputTokens": 100,
+        "outputTokens": 20,
+        "cacheReadTokens": 50,
+        "cacheWriteTokens": 5
+      }
+    },
+    "todo": {
+      "done": 0,
+      "running": 0,
+      "total": 0
+    },
+    "wrote": {},
+    "read": {},
+    "spawnByName": {},
+    "teamMsg": {}
+  }
+}

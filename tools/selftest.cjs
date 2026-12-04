@@ -4208,6 +4208,19 @@ function functionBodyOf(source, needle) {
     }
   });
 
+  await check('graph.js 的 golden 快照：整体折叠形状不许漂（四个断言式闸门的盲区）', () => {
+    // 为什么需要它：现有闸门全是「预期值写死」的断言式。一旦某行为被**多点同时改动**
+    // 而每处都自洽，闸门全绿但整体形状已漂。graph.js 2904 行、折叠会话事件成画布数据、
+    // 改过很多次，此前没有任何「整体形状」的锚。
+    // 做法照 dsh-leader 的 self-exec.snapshot：**只锁稳定字段**，且写明哪些故意不锁
+    // （见 tools/graph-snapshot.cjs 的文件头）。
+    const { spawnSync } = require('node:child_process');
+    const run = spawnSync(process.execPath, [path.join(__dirname, 'graph-snapshot.cjs')], { encoding: 'utf8' });
+    if (run.status === 2) return '快照脚本环境不满足：' + (run.stderr || run.stdout || '').slice(0, 300);
+    if (run.status !== 0) return '折叠形状漂移：' + (run.stdout + run.stderr).slice(0, 500);
+    return true;
+  });
+
   await check('决策台账：显式 DSH_HOME 优先（否则跑测试会在用户真实目录留台账）', () => {
     // 现场：2026-12-04 的探针把 DSH_HOME 设成临时目录，台账却写进了 C:\Users\ZWS\.dsh\。
     // 根因是 locateDshHome 的「<candidate>/profiles 存在」启发式排在显式环境变量之前生效。
