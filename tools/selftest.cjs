@@ -4564,7 +4564,7 @@ function functionBodyOf(source, needle) {
       logs: [],
       concerns: [],
     });
-    assert.ok(guessed.includes('疑似占位'), '启发式命中时没标出来：' + guessed.slice(0, 300));
+    assert.ok(guessed.includes('占位·疑似'), '启发式命中时没标出来：' + guessed.slice(0, 300));
     assert.ok(guessed.includes('这是猜的'), '启发式没承认自己在猜（用户要求「启发式只当兜底」）：' + guessed.slice(0, 400));
     assert.ok(guessed.includes('ran: false/true') || guessed.includes('ran: true/false'), '没给出消除猜测的办法：' + guessed.slice(0, 500));
     assert.ok(guessed.includes('1/2'), '没有给出计数：' + guessed.slice(0, 500));
@@ -5718,7 +5718,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2395-2399）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2547-2399）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,

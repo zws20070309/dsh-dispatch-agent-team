@@ -3183,7 +3183,10 @@ async function main() {
       const notes = Array.isArray(result.diagnostics) ? result.diagnostics : [];
       // 2026-12-04 第三轮：措辞从「占位」改成「不是实证」，并新增「有 N 条没写 ran」这条自曝。
       // 断言不许绑死字面量，但必须确实给出了可执行的提醒。
-      if (!notes.some((item) => typeof item === 'string' && item.includes('不是实证'))) {
+      // 占位计数按来源拆开后（2026-12-04 第五轮），diag 文案分成两条：
+      // 「你自己标注没跑（ran: false）」与「没写 ran，工具按文字猜」。两者都算给出了提醒。
+      const hasReminder = notes.some((item) => typeof item === 'string' && (item.includes('没跑') || item.includes('猜')));
+      if (!hasReminder) {
         return '没有给出「这条不是实证」的提醒：' + JSON.stringify(result.diagnostics);
       }
       // 启发式兜底时必须承认在猜（用户裁决：启发式只能当兜底，且在回执里承认）。
@@ -3192,7 +3195,7 @@ async function main() {
       }
       // 投递正文里也要标出来 —— 审查者要能一眼跳过，不浪费复算。
       const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
-      if (!text.includes('疑似占位')) return '投递正文里没有标记启发式命中：' + text.slice(0, 200);
+      if (!text.includes('占位·疑似')) return '投递正文里没有标记启发式命中：' + text.slice(0, 200);
       if (!text.includes('这是猜的')) return '投递正文里没承认在猜：' + text.slice(0, 200);
       if (!text.includes('1/2')) return '投递正文里没有占位计数：' + text.slice(0, 300);
       return true;
@@ -3226,6 +3229,59 @@ async function main() {
       const idxTrue = lines.findIndex((l) => l.includes('node b.mjs'));
       if (idxTrue < 0) return '正文里找不到 node b.mjs 那一行';
       if (lines[idxTrue].includes('占位')) return 'ran:true 被启发式推翻了：' + lines[idxTrue];
+      return true;
+    });
+    // ── logs 存在性三态 + 占位按来源拆开（2026-12-04 第五轮真机）────────────────
+    // 真机事实：builder-5 把一条不存在的路径放进 logs，返回值照样 logsSent:2、diagnostics:[]，
+    // 零提示；builder-4 的探针包期望 placeholderCommands=1 实得 2（自报与猜测混成一个数）。
+    handoffSent.length = 0;
+    const triState = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: 'logs 存在性三态',
+        claims: ['c1'],
+        commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+        logs: [
+          { path: '.probe-tmp/definitely-not-here-99999.log', note: '不存在' },
+          { path: process.cwd() + '/package.json', note: '存在' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：logs 路径不存在必须回执（真机第五轮：原来零提示，审查者白读一轮）', () => {
+      if (triState.accepted !== true) return JSON.stringify(triState);
+      if (triState.missingLogs !== 1) return 'missingLogs=' + String(triState.missingLogs) + '，期望 1';
+      const notes = Array.isArray(triState.diagnostics) ? triState.diagnostics : [];
+      if (!notes.some((item) => typeof item === 'string' && item.includes('不存在'))) {
+        return '没有给出「路径不存在」的提醒：' + JSON.stringify(triState.diagnostics);
+      }
+      const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
+      if (!text.includes('日志路径不存在')) return '投递正文里没有汇总句：' + text.slice(0, 300);
+      // 存在的那条不许被误标。
+      const existLine = text.split('\n').find((l) => l.includes('package.json'));
+      if (existLine !== undefined && existLine.includes('不存在')) return '存在的日志被误标：' + existLine;
+      return true;
+    });
+
+    handoffSent.length = 0;
+    const split = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '占位按来源拆开',
+        claims: ['c1'],
+        commands: [
+          { command: 'a', output: 'v24.14.1', ran: false },
+          { command: 'b', output: '预期回显：x', ran: true },
+          { command: 'd', output: '预期回显：y' },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：占位计数按来源拆开（declared / guessed 各自独立，真机第五轮期望 1 实得 2）', () => {
+      if (split.declaredPlaceholders !== 1) return 'declaredPlaceholders=' + String(split.declaredPlaceholders) + '，期望 1';
+      if (split.guessedPlaceholders !== 1) return 'guessedPlaceholders=' + String(split.guessedPlaceholders) + '，期望 1';
+      if (split.placeholderCommands !== 2) return 'placeholderCommands=' + String(split.placeholderCommands) + '，期望 2（两者之和）';
+      if (split.guessedCommands !== 1) return 'guessedCommands=' + String(split.guessedCommands) + '，期望 1';
       return true;
     });
     // 反向：全真回显时不许出现任何占位字样（否则真干活的人被冤枉）。
