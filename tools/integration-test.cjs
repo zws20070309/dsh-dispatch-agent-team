@@ -3242,7 +3242,9 @@ async function main() {
         claims: ['c1'],
         commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
         logs: [
-          { path: '.probe-tmp/definitely-not-here-99999.log', note: '不存在' },
+          // 必须给 cwd：相对路径 + 无 cwd 现在正确地判 unknown（不是 missing）。
+          // 这正是第六轮修掉的缺陷 —— 拿工具进程 cwd 去猜发件人的工作目录必然误报。
+          { path: '.probe-tmp/definitely-not-here-99999.log', note: '不存在', cwd: process.cwd() },
           { path: process.cwd() + '/package.json', note: '存在' },
         ],
       },
@@ -3263,6 +3265,46 @@ async function main() {
       return true;
     });
 
+    // ── 相对路径 + 无 cwd 必须判 unknown（2026-12-04 第六轮真机误报根因）──────────────
+    // 真机 seq=1360/1413：三条 logs 里有一条文件**确实存在**，但因为它写的是相对路径、
+    // 条目没带 cwd，工具回落到宿主进程 cwd（插件安装目录）→ 解析成不存在的路径 → 报 missing。
+    // 发件人看到「3/3 条日志路径不存在」，实际只有 2 条不存在。
+    // 根因：拿工具进程的 cwd 去猜发件人的工作目录 —— 两者根本不是同一个地方。
+    handoffSent.length = 0;
+    const noCwd = await handoffToolOnOwnLedger.execute(
+      {
+        target: 'builder',
+        summary: '相对路径无 cwd',
+        claims: ['c1'],
+        commands: [{ command: 'node -v', output: 'v24.14.1', ran: true }],
+        logs: [
+          { path: '.probe-tmp/whatever.log', note: '无 cwd' },
+          { path: 'package.json', note: '有 cwd', cwd: process.cwd() },
+          { path: '.probe-tmp/definitely-not-here-99999.log', note: '有 cwd 但不存在', cwd: process.cwd() },
+        ],
+      },
+      { agent: { id: 'scout-agent' } },
+    );
+    check('handoff_evidence：相对路径 + 无 cwd 必须判 unknown（判 missing 会冤枉真写了日志的人）', () => {
+      // unknown 与 missing 必须分开计数：一个说「不知道」，一个说「确实没有」。
+      if (noCwd.unprobedLogs !== 1) return 'unprobedLogs=' + String(noCwd.unprobedLogs) + '，期望 1（那条没给 cwd 的）';
+      if (noCwd.missingLogs !== 1) return 'missingLogs=' + String(noCwd.missingLogs) + '，期望 1（那条给了 cwd 但真不存在）';
+      const notes = Array.isArray(noCwd.diagnostics) ? noCwd.diagnostics : [];
+      if (!notes.some((item) => typeof item === 'string' && item.includes('判不了'))) {
+        return '没有给出「判不了」的提醒：' + JSON.stringify(noCwd.diagnostics);
+      }
+      if (!notes.some((item) => typeof item === 'string' && item.includes('不是不存在'))) {
+        return '没有点明「不是不存在」（读者会当成文件丢了）：' + JSON.stringify(noCwd.diagnostics);
+      }
+      const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
+      // 正文汇总句也要分开说：只报 missing 而不提 unknown，读者会把「判不了」当成「没问题」。
+      if (!text.includes('条路径判不了')) return '正文没有「判不了」汇总句（读者会把 unknown 当成没问题）：' + text.slice(0, 400);
+      const unknownLine = text.split('\n').find((l) => l.includes('whatever.log'));
+      if (unknownLine !== undefined && unknownLine.includes('这条路径**不存在**')) {
+        return 'unknown 被误标成不存在：' + unknownLine;
+      }
+      return true;
+    });
     handoffSent.length = 0;
     const split = await handoffToolOnOwnLedger.execute(
       {
@@ -3298,7 +3340,9 @@ async function main() {
     check('handoff_evidence：真实回显不许被判成占位（误判会让真跑过的人被要求重跑）', () => {
       if (clean.placeholderCommands !== undefined) return '真实回显被标了占位：' + String(clean.placeholderCommands);
       const text = handoffSent[0].request.content.map((block) => block.text || '').join('');
-      if (text.includes('占位')) return '投递正文里出现了占位字样：' + text.slice(0, 200);
+      // 只许看 commands 段：logs/汇总里出现「占位」是正常措辞（那是别的机制在说事）。
+      const cmdSection = text.split('## 落盘的日志')[0];
+      if (cmdSection.includes('占位')) return '投递正文的 commands 段出现了占位字样：' + cmdSection.slice(0, 300);
       return true;
     });
     // ── 真机误判回归（2026-12-04 第二轮，Lead 自己实测踩到）────────────────────
