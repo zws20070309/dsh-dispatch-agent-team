@@ -350,6 +350,29 @@ async function main() {
   console.log('lib 真链路（cordis + dsh-tools + dsh-system-prompt）');
 
   // ── 1) 收窄真的发生 ─────────────────────────────────────────────────────────
+  // ── handoff_evidence 必须从**真实安装路径**装进队员的工具面（不是只在定义表里）──
+  // 为什么要单独钉（2026-12-04）：上面那条「名字表覆盖」门只证明 teamToolDefinitions
+  // **能产出**定义；但工具要真的装上，还得走 installTeamTools → scoped.tools.register。
+  // 中间任何一步（include 传错、作用域不对、registry 过滤）都会让它在模型侧**不存在**，
+  // 而不报任何错。这里读的是真实 cordis 视图（root.get('tools').view(scope).visible），
+  // 就是模型实际看得见的那个集合。
+  check('handoff_evidence：真实安装路径装进了队员与 Lead 的工具面（读的是 cordis 视图）', () => {
+    if (!scoutTools.includes(roster.HANDOFF_TOOL_NAME)) {
+      return `队员的工具视图里没有 ${roster.HANDOFF_TOOL_NAME}（队员互发证据包这条能力等于没有）`;
+    }
+    if (!builderTools.includes(roster.HANDOFF_TOOL_NAME)) {
+      return `另一个队员的工具视图里也没有 ${roster.HANDOFF_TOOL_NAME}`;
+    }
+    if (!leadTools.includes(roster.HANDOFF_TOOL_NAME)) {
+      return `Lead 的工具视图里没有 ${roster.HANDOFF_TOOL_NAME}（它也要能把证据包投给审查者）`;
+    }
+    // 反方向：证明我们读的是**真实视图**而不是空集合（若视图机制失效，上面三条会假绿）
+    if (scoutTools.length === 0 || leadTools.length === 0) {
+      return '工具视图是空的 —— 上面三条「包含」断言会假绿，先查视图机制';
+    }
+    return true;
+  });
+
   check('队员拿不到 goal / 子代理 / Lead 专属开关；Lead 拿得到', () => {
     const leaked = roster.TEAMMATE_TOOL_DENY.filter((name) => scoutTools.includes(name));
     if (leaked.length > 0) return `队员竟然还能看到：${leaked.join(', ')}（restrict 没生效）`;
