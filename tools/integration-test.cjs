@@ -925,6 +925,50 @@ async function main() {
     return true;
   });
 
+  // ── 最坏情况：只 provide webServer，其余可选服务全缺席 ─────────────────────────
+  // 为什么必须单测（2026-12-04）：生产里 connection / agentTeams / agents / settings / llm
+  // 全都是**可选**的（inject 只声明 webServer，其余走 ctx.get 惰性取）。而本轮新加的
+  // recordAudit / auditStatus 在 apply 路径上被调用 —— 一旦它在「服务缺席」时抛错，
+  // 整个插件会加载失败，连配置页都没有。上面那条 apply 门跑的是**服务齐全**的 ctx，
+  // 测不到这个最坏情况。
+  //
+  // 做法：新建一个只 provide webServer + logger 的 root，跑一次真实 apply。
+  //
+  // 变异验证的结论（如实记录，免得后人以为这条门能抓一切）：
+  //   · 让 appendAuditOnce 抛错 → **门不红**，因为它在 try/catch 里（这是**正确行为**：
+  //     台账是旁路观测，任何失败都不该影响主流程）。也就是说这条门验证的是「apply 不抛」，
+  //     而「台账内部出错也不抛」由 lib/audit.js 自己的失败计数门覆盖（见 selftest 那条
+  //     「写不进去时只计数、不抛、不递归」）。
+  //   · 让 auditStatus 抛 → 门也不红：它只在 writeStatusFile 里被调用，而那是
+  //     fire-and-forget（index.js:851 的 .catch 只 warn），设计上就不该冒泡到 apply。
+  //   所以这条门的真实价值是：**证明 apply 在任何可选服务缺席时都能活下来并注册路由**，
+  //   而不是「证明每个子调用都不抛」。
+  await (async () => {
+    const { Context: C } = cordis;
+    const bare = new C();
+    const bareRoutes = [];
+    bare.provide('webServer', { register(r) { bareRoutes.push(r); return () => {}; } });
+    bare.provide('logger', { warn() {}, info() {}, error() {} });
+    let applyError;
+    try {
+      await indexModule.apply(bare, {});
+    } catch (error) {
+      applyError = error;
+    }
+    check('最坏情况：只给 webServer、其余可选服务全缺席时 apply() 必须不抛且仍注册路由', () => {
+      if (applyError !== undefined) {
+        return `可选服务全缺席时 apply() 抛了：${applyError && applyError.message ? applyError.message : String(applyError)}`
+          + '（生产里那些服务全是可选的，抛错 = 整个插件加载失败，连配置页都没有）';
+      }
+      const bareRoute = bareRoutes.find((candidate) => candidate.path === '/zws-dispatch-agent-team/api');
+      if (bareRoute === undefined) {
+        return `可选服务缺席时没有注册配置页路由，已注册：${JSON.stringify(bareRoutes.map((r) => r.path))}`;
+      }
+      if (typeof bareRoute.handler !== 'function') return 'bare 路由的 handler 不是函数';
+      return true;
+    });
+  })();
+
   // ── 真链路：超限请求体必须 413 且连接被断开（2026-12-04）──────────────────────────
   // 为什么必须用**真 http server** 而不是断言源码字符串：这条判据的对象是「线上行为」。
   // 2026-12-04 的探针（.probe-tmp/probe-readbody-adversarial.mjs）实测两件事：
