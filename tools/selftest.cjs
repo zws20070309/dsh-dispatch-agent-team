@@ -1149,6 +1149,26 @@ function functionBodyOf(source, needle) {
       'withNote 不许在 noteChanged 为假时整体短路 —— 那会把僵尸提示一起吞掉（它必须不受去重限制）');
   });
 
+  await check('modelCoverageNote：单人档不许说「1 名队员全部」（病句，真机第十二轮）', () => {
+    // 真机形状（session-0c11603e 第十二轮，builder-10 的 list_agents 返回）：
+    //   13 行 = 1 个 lead + 12 个 teammate，其中只有 builder-10 带 model。
+    // 顺着这个形状去查「全员都没有」这一档，发现单数档措辞是病句：
+    //   「当前 1 名队员**全部**还没有模型记录」——「全部」在 1 个人身上没有意义。
+    const one = roster.modelCoverageNote([
+      { target: 'lead', role: 'lead', status: 'running', diagnostics: [] },
+      { target: 'builder', role: 'teammate', status: 'inactive', diagnostics: [] },
+    ]);
+    assert.equal(typeof one, 'string', '单个队员且没有 model 时必须提示（越需要解释越不能沉默）');
+    assert.ok(!one.includes('1 名队员**全部**'), '单数档出现了「1 名队员全部」这种病句：' + one.slice(0, 120));
+    assert.ok(one.includes('唯一这名队员'), '单人档必须说清「就这一个人」，而不是套用复数的「全部」：' + one.slice(0, 120));
+    // 复数档仍要说「全部」（那是准确的）。
+    const many = roster.modelCoverageNote([
+      { target: 'lead', role: 'lead', status: 'running', diagnostics: [] },
+      { target: 'a', role: 'teammate', status: 'inactive', diagnostics: [] },
+      { target: 'b', role: 'teammate', status: 'inactive', diagnostics: [] },
+    ]);
+    assert.ok(many.includes('2 名队员**全部**'), '复数档必须说「全部」：' + many.slice(0, 120));
+  });
   await check('model 覆盖说明：全员无 model 也必须有提示（真机第十一轮从 list_agents 形状挖出）', () => {
     // 真机事实（session-0c11603e 第十一轮 seq=2240）：11 名队员里 1 个有 model、10 个没有，
     // 命中混合档，提示正常。但**全员都没有**这一档原来和「全员都有」一样返回 undefined。
