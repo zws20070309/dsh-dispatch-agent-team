@@ -372,6 +372,21 @@ Lead 自己复核关键结论后给你最终答案
 队员看到的是另一份子集：没有 `spawn_teammate` / `interrupt_agent`（只有 Lead 能创建或打断），
 多一个 `report_result`（交付报告）与 `ask_lead`（中途向 Lead 提问），也没有目标与子代理工具。
 
+### `/team status`（配置页打不开时的唯一通道）
+
+`/team status` 把已有的 runtime 状态投影成可读文本，**末行是机器可读 JSON**（人读上面几行，脚本读最后一行）：
+
+| 输出 | 来源 |
+|---|---|
+| 已开启团队的会话数 | `runtime.sessionMemory()` |
+| 故障 / 信息通道条数 + 最近 5 条故障 | `runtime.diagnostics()` / `runtime.notes()` |
+| 缓存保活模式与命中率 | `runtime.keepaliveStats()` |
+| **决策台账路径 + 写入失败次数** | `runtime.auditStatus()` |
+
+不是新采集：配置页读的是同一份，所以命令行与页面**永远说同一件事**。
+加它是因为 2026-11-30 那次安全修复（配置页路由接官方准入闸）证明「配置页可能打不开」——
+准入闸判拒绝时，斜杠命令是唯一还能问状态的通道。仍然**没有** `/team off`（关闭走 `disable_agent_team` 工具，用户 2026-09-28 的明确要求）。
+
 ### 决策台账（`dispatch-agent-team-audit.jsonl`）
 
 内存里的诊断是**环形缓冲**（50 条，溢出即丢），状态文件是**全量重写**（只反映此刻）。

@@ -1061,6 +1061,40 @@ async function main() {
     return true;
   });
 
+  // ── /team status：配置页打不开时唯一的问状态通道（2026-12-04）────────────────────
+  // 为什么需要：状态信息此前全在配置页里，而 2026-11-30 那次安全修复（配置页路由接官方
+  // 准入闸）恰好证明「配置页可能打不开」。准入闸判拒绝时，斜杠命令是唯一还能问的通道。
+  {
+    const teamCommand = commands.find(KEY_DISPATCH_AGENT, 'team');
+    const handler = teamCommand === undefined ? undefined : teamCommand.handler;
+    let statusResult;
+    if (typeof handler === 'function') {
+      try {
+        statusResult = await handler({ agent: leadAgent, rawInput: 'status' });
+      } catch (error) {
+        statusResult = { kind: 'error', text: 'handler 抛错：' + (error && error.message ? error.message : String(error)) };
+      }
+    }
+    check('/team status：返回可读状态 + 末行机器可读 JSON（配置页打不开时的唯一通道）', () => {
+      if (typeof handler !== 'function') return '/team 的 handler 不是函数';
+      if (statusResult === undefined) return 'status 子命令没有返回任何东西';
+      if (statusResult.kind !== 'success') return `kind=${statusResult.kind}，text=${String(statusResult.text).slice(0, 200)}`;
+      const lines = String(statusResult.text).split('\n');
+      const last = lines[lines.length - 1];
+      let json;
+      try { json = JSON.parse(last); } catch { return '末行不是合法 JSON：' + last.slice(0, 120); }
+      // 字段固定（人读上面几行、脚本读最后一行）；这里只核形状，不核具体数值（会随测试夹具变）。
+      for (const key of ['sessions', 'diagnostics', 'notes', 'auditPath', 'auditWriteFailures']) {
+        if (!Object.prototype.hasOwnProperty.call(json, key)) return '末行 JSON 缺字段 ' + key;
+      }
+      if (typeof json.sessions !== 'number') return 'sessions 不是数字';
+      if (json.auditPath !== null && typeof json.auditPath !== 'string') return 'auditPath 既不是 null 也不是字符串';
+      // 正文里必须点明「决策台账」（那是本轮新增、用户最需要自己去找的东西）。
+      if (!String(statusResult.text).includes('决策台账')) return '正文没提决策台账（用户不知道去哪翻）';
+      return true;
+    });
+  }
+
   check('边界：别的 preset 会话**看不到** /team（这就是用户实测到的越界，现在必须为 false）', () => {
     const names = commandNames(KEY_OTHER_AGENT);
     if (names.includes('team')) return `非调度模式会话竟然能看到 /team：${names.join(', ')}`;
