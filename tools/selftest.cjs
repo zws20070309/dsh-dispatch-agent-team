@@ -4208,6 +4208,24 @@ function functionBodyOf(source, needle) {
     }
   });
 
+  await check('/team status 用到的每个 runtime.* 都必须真的从 lib/runtime.js 导出', () => {
+    // 为什么单钉这一条（2026-12-04）：preset.js 走的是**模块命名空间**（import * as runtime），
+    // 不是 installTeamTools 用的那个 runtimeApi 门面 —— 所以上面那条「门面完整性」门管不到它。
+    // 而 runStatus 里的写法是 `typeof runtime.x === 'function' ? runtime.x() : fallback`，
+    // 一旦某个名字没导出，它会**静默走 fallback**（显示「—」），看上去只是「没有数据」，不是报错。
+    // 这条门把「runStatus 真的读了哪些 runtime.*」抽出来，逐个核导出。
+    const presetSrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'preset.js'), 'utf8');
+    const start = presetSrc.indexOf('function runStatus(');
+    assert.ok(start >= 0, '找不到 runStatus（改名了？这条门要跟着改）');
+    // 切出 runStatus 函数体（到下一个顶层 `}` 为止的粗略切片足够：它内部没有嵌套的同名函数）
+    const body = presetSrc.slice(start, presetSrc.indexOf('\n}', start) + 2);
+    const used = new Set([...body.matchAll(/runtime\.([A-Za-z_]\w*)/g)].map((m) => m[1]));
+    assert.ok(used.size >= 4, `runStatus 只解析出 ${used.size} 个 runtime.* 依赖，正则漂了？`);
+    // 必须真的包含本轮新增的 auditStatus（否则「决策台账」那一行永远是「不可用」）
+    assert.ok(used.has('auditStatus'), 'runStatus 没有读 runtime.auditStatus —— 决策台账那一行会永远显示不可用');
+    return true;
+  });
+
   await check('graph.js 的 golden 快照：整体折叠形状不许漂（四个断言式闸门的盲区）', () => {
     // 为什么需要它：现有闸门全是「预期值写死」的断言式。一旦某行为被**多点同时改动**
     // 而每处都自洽，闸门全绿但整体形状已漂。graph.js 2904 行、折叠会话事件成画布数据、
