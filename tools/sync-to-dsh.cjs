@@ -74,6 +74,7 @@ const FILES = [
   'cordis.patch.yml',
   'presets/dispatch-mode.patch.yml',
   'icon.svg',
+  'icon-180.png',
   'LICENSE',
   '.gitattributes',
   '.gitignore',
