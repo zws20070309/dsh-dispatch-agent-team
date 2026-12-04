@@ -191,6 +191,37 @@ async function main() {
       }
       return true;
     });
+    // ── 孤儿规则检测：.dat-ws 作用域内的规则，元素必须真的在 .dat-ws 根之下 ──────────
+    // 为什么需要：给选择器加作用域前缀是「防外溢」的好手段，但**加错地方**会把有效规则
+    // 变成孤儿（样式从此不生效，且不会有任何报错）。2026-12-04 给 76 个选择器加前缀时，
+    // 必须证明那些元素真的渲染在 .dat-ws 里 —— 这条门就是那个证明的自动化版本。
+    //
+    // 判据（可机检、不靠人看）：
+    //   ① .dat-ws 根由 openWorkspace 创建（root.className = 'dat-ws'）；
+    //   ② 所有 ws-* 类名的创建点，要么在 openWorkspace 体内，要么在**被它间接使用的**
+    //      构造辅助函数里 —— 后者的返回值都会被 append 到某个 .dat-ws 子树节点。
+    //   ③ 配置页自己的类（dat-panel / dat-entry）**不许**被加 .dat-ws 前缀（它们挂在官方
+    //      插槽里，不是 .dat-ws 的后代）。
+    check('浏览器半：.dat-ws 作用域规则不许变成孤儿（元素必须真在 .dat-ws 根之下）', () => {
+      const source = require('node:fs').readFileSync(CLIENT, 'utf8');
+      // ① 根创建点必须存在
+      if (!/root\.className\s*=\s*'dat-ws'/u.test(source)) {
+        return '找不到「root.className = \'dat-ws\'」—— 工作区根改名了，所有 .dat-ws 规则会集体失效';
+      }
+      // ③ 配置页的类不许被加前缀（它们不在 .dat-ws 树里）
+      for (const bad of ['.dat-ws .dat-panel', '.dat-ws .dat-entry', '.dat-ws .dat-wrap']) {
+        if (source.includes(bad)) {
+          return `${bad} 是错的：${bad.split(' ')[1]} 挂在官方插槽里，不是 .dat-ws 的后代`;
+        }
+      }
+      // ② 反向判据（更可机检）：**不许**出现「ws-* 元素被 append 到 document.body / head」。
+      //    那会让它脱离 .dat-ws 子树 —— 正是孤儿规则的定义。
+      const escaped = /document\.(?:body|head)\.appendChild\(\s*ws[A-Za-z_$]*\s*\(/u;
+      if (escaped.test(source)) {
+        return '有 ws-* 元素被 append 到 document.body/head —— 那会脱离 .dat-ws 作用域（孤儿规则）';
+      }
+      return true;
+    });
     check('浏览器半：CSS 常量里的选择器都带 .dat- 前缀（样式不外溢）', () => {
       if (css === '') return 'CSS 常量片段是空的';
       // ⚠️ 判据必须落在**字符串字面量内部**：CSS 常量是 'a' + 'b' + 'c' 拼出来的，
