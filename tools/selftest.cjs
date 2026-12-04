@@ -4573,6 +4573,52 @@ function functionBodyOf(source, needle) {
     // F：只 unknown 时 missingLogs 必须缺席（两个计数互相独立）
     assert.deepEqual(counts(mk([{ path: 'a/x.log' }, { path: 'a/y.log' }])), { missing: 0, unknown: 2 }, 'F 组：只 unknown');
   });
+  await check('report_result：nextAction 只在**真欠账**时出现（四种边界，真机第十轮）', () => {
+    // 真机事实（session-0c11603e 第十轮，seq=2065）：builder-8 的原始返回值是
+    //   diagnostics: []   nextAction: '报告已投递给 Lead，但你 claim 的 task-9…action=complete…'
+    // 两者不再重复 ✅。但「有欠账时给」只证明了一半 —— 另一半是**没欠账时不许给**：
+    // 一个永远存在的 nextAction 会让模型每次都以为还有活没干。
+    const mkTool = (tasks) => {
+      const rows = [
+        { id: 'lead-1', name: 'lead', role: 'lead', status: 'running', diagnostics: [] },
+        { id: 'b1', name: 'builder', role: 'teammate', status: 'running', diagnostics: [] },
+      ];
+      const agentTeams = {
+        listMembers: () => rows,
+        listTasks: () => tasks,
+        sendMessage: () => ({ ok: true, messageId: 'm1', status: 'accepted' }),
+        // ⚠️ subagentsOf() 只从 agentTeams.ctx 取；不给 ctx 的话 namesOf 到不了，
+        // callerName 退化成裸 id，与 ownerName 永不相等 —— 欠账永远判不出来（第九轮踩过）。
+        ctx: {
+          get: (name) => (name === 'subagents' ? {
+            rootOf: (agent) => (agent?.id === 'lead-1' ? agent : { id: 'lead-1' }),
+            namesOf: () => ({ self: 'builder', parent: 'lead' }),
+          } : undefined),
+        },
+      };
+      const runtime = { loadConfig: async () => {}, recordReport: () => ({ ok: true }), markReportDelivered: () => {} };
+      return handoffTools.teamToolDefinitions({ runtime, agentTeams, include: [roster.REPORT_TOOL_NAME] })
+        .find((d) => d.name === roster.REPORT_TOOL_NAME);
+    };
+    const args = { status: 'completed', summary: 's', evidence: ['e'], acceptance: 'ran it', unresolved: [], changed_files: [] };
+    return (async () => {
+      // ① 名下没有 in_progress 任务 → 必须缺席
+      const none = await mkTool([]).execute(args, { agent: { id: 'b1' } });
+      if (none.nextAction !== undefined) return '没有欠账却给了 nextAction：' + JSON.stringify(none.nextAction);
+      // ② 名下任务已 completed → 必须缺席
+      const done = await mkTool([{ id: 't1', revision: 3, status: 'completed', ownerName: 'builder', ready: false }]).execute(args, { agent: { id: 'b1' } });
+      if (done.nextAction !== undefined) return '任务已完成却给了 nextAction：' + JSON.stringify(done.nextAction);
+      // ③ 别人的 in_progress → 必须缺席（不许替别人操心）
+      const other = await mkTool([{ id: 't1', revision: 2, status: 'in_progress', ownerName: 'someone-else', ready: false }]).execute(args, { agent: { id: 'b1' } });
+      if (other.nextAction !== undefined) return '别人的任务却给了我 nextAction：' + JSON.stringify(other.nextAction);
+      // ④ 自己的 in_progress → 必须给，且不许与 diagnostics 重复
+      const mine = await mkTool([{ id: 't1', revision: 2, status: 'in_progress', ownerName: 'builder', ready: false }]).execute(args, { agent: { id: 'b1' } });
+      if (typeof mine.nextAction !== 'string' || mine.nextAction === '') return '自己的欠账没给 nextAction：' + JSON.stringify(mine);
+      if (!mine.nextAction.includes('complete')) return 'completed 该指 complete：' + mine.nextAction;
+      if ((mine.diagnostics ?? []).includes(mine.nextAction)) return 'nextAction 与 diagnostics 重复：' + mine.nextAction.slice(0, 60);
+      return true;
+    })();
+  });
   await check('report_result：nextAction 与 diagnostics 不许重复同一条（真机第九轮 builder-7 取证）', () => {
     // 真机事实（session-0c11603e 第九轮，seq=1963 的原始返回值）：
     //   diagnostics: ["报告已投递给 Lead，但你 claim 的 task-8（当前 revision 2） 还挂在 in_progress：…"]
