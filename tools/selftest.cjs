@@ -3868,6 +3868,38 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('命中率告警的归因判据：prefixChanged 只看 system/tools（历史追加不算翻面）', () => {
+    // ── 这条钉的是「告警凭什么说前缀在翻面」（2026-12-05 真机误报）────────────────
+    // 旧告警无条件断言「前缀很可能在反复翻面」。真机反例：某些队员会话 300~400 次请求
+    // cacheReadTokens 恒为 0，而同批跑另一条线路的会话 98%+，审计工具数出来的前缀
+    // 完整可复用率是 88% —— 前缀没翻面，是那条线路不报缓存。
+    // 判据必须能从本进程看到的事实里算出来，所以先钉住这个纯函数的口径。
+    const S = { name: 'read' };
+    const base = { system: 'SYS', tools: [S] };
+    assert.equal(cache.prefixChanged(base, { system: 'SYS', tools: [S] }), false,
+      '两份逐字节相同的前缀被判成「变了」—— 会把 provider 侧问题说成前缀翻面');
+    assert.equal(cache.prefixChanged(base, { system: 'SYS2', tools: [S] }), true,
+      'system 变了却没被判成「变了」—— 前缀作废会被漏掉');
+    assert.equal(cache.prefixChanged(base, { system: 'SYS', tools: [{ name: 'edit' }] }), true,
+      'tools 变了却没被判成「变了」—— 工具面重装是真实的翻面来源');
+    // 历史消息**追加**不算翻面：这个函数根本不看 messages（缓存前缀的语义就是「前面那段还在」）。
+    assert.equal(cache.prefixChanged(
+      { system: 'SYS', tools: [S], messages: [{ role: 'user', content: 'a' }] },
+      { system: 'SYS', tools: [S], messages: [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }] },
+    ), false, '历史追加被判成翻面 —— 每轮都会误报，等于每次对话都告警');
+    // 没有 tools 与空 tools 等价（都没工具，对前缀的影响相同）
+    assert.equal(cache.prefixChanged({ system: 'SYS' }, { system: 'SYS', tools: [] }), false,
+      '「没有 tools」与「空 tools」被判成不同 —— undefined 与 [] 对前缀的影响相同');
+    // 边界：任一侧缺失不判「变了」（没样本 ≠ 变了；误判会制造假告警）
+    assert.equal(cache.prefixChanged(undefined, base), false, '上一次请求缺失时不该判「变了」');
+    assert.equal(cache.prefixChanged(base, undefined), false, '这一次请求缺失时不该判「变了」');
+    // 统计形状：两个计数必须在 emptyStats 里（否则累加会抛 undefined）
+    const stats = cache.emptyStats();
+    assert.equal(stats.prefixSamples, 0, 'emptyStats 缺 prefixSamples');
+    assert.equal(stats.prefixChanges, 0, 'emptyStats 缺 prefixChanges');
+    return true;
+  });
+
 
   await check('冻结守卫的**时序**：reassign 之后必须重装，否则 spawn 时它永远装不上（P0-A 修复）', () => {
     // ── 这条闸门钉的是一个**我在真机验收前自己查出来的口子** ──────────────────

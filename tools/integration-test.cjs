@@ -3213,7 +3213,103 @@ async function main() {
       for await (const _chunk of ka3.handleStream(leadOptions(), () => fakeStream(llmUsage))) { /* 消费掉 */ }
     }
     check('命中率告警：同一线路只告一次（去重）', () => (alerts.length === 1 ? true : `去重失效，alerts=${alerts.length}`));
+    // ── 归因必须是**事实**，不是默认猜测（2026-12-05 真机误报）────────────────────
+    // 本文这一段一直在用**同一份** leadOptions()（system/tools 逐字节相同），
+    // 也就是「前缀稳定但零命中」这个真实形态。旧告警在这种情况下仍然断言
+    // 「前缀很可能在反复翻面」，把用户引去查一个查不出东西的方向 ——
+    // 真机依据：某些队员会话 300~400 次请求 cacheReadTokens 恒为 0，
+    // 而同批跑另一条线路的会话命中率 98%+，审计工具数出的前缀复用率是 88%。
+    check('命中率告警：前缀一次都没变时，不许断言「前缀在翻面」（provider 侧才是不报缓存的解释）', () => {
+      if (alerts.length !== 1) return `alerts=${alerts.length}`;
+      if (alerts[0].includes('前缀确实在翻面')) return `前缀没变却断言翻面：${alerts[0].slice(0, 160)}`;
+      if (alerts[0].includes('前缀很可能在反复翻面')) return '仍然保留了无条件断言「前缀很可能在反复翻面」的旧措辞';
+      if (!alerts[0].includes('一次都没变')) return `没说清前缀是稳定的：${alerts[0].slice(0, 200)}`;
+      if (!alerts[0].includes('不返回缓存读数')) return `没给出真实原因（线路不报缓存）：${alerts[0].slice(0, 200)}`;
+      return true;
+    });
     ka3.detach('test-done');
+  })();
+
+  // G) 对照：前缀**真的**在变（system 每次都不同）→ 这时才允许断言「前缀在翻面」。
+  //    没有这条负对照，上面那条「不许说翻面」可能只是把文案改成了一句永不成真的空话。
+  await (async () => {
+    timers.length = 0;
+    const alerts = [];
+    const ka4 = cache.createKeepalive({
+      log: () => {}, note: () => {},
+      alert: (message) => alerts.push(message),
+      llmOf: () => llmStub,
+      waitersOf: () => 0,
+      overridesOf: () => ({ 'our-free-model/space-bunny-free': { mode: 'on' } }),
+      leadMarker: playbook.LEAD_MARKER,
+      teammateMarker: playbook.TEAMMATE_MARKER,
+      now: () => clock,
+      setTimeoutFn: (callback, delay) => { const handle = { callback, delay, unref() {} }; timers.push(handle); return handle; },
+      clearTimeoutFn: (handle) => { const at = timers.indexOf(handle); if (at >= 0) timers.splice(at, 1); },
+      random: () => 0.5,
+    });
+    ka4.attach({ agentId: leadAgent.id, provider: 'our-free-model', model: 'space-bunny-free' });
+    llmUsage = { inputTokens: 500, cacheReadTokens: 0, outputTokens: 1 };
+    for (let round = 0; round < cache.LOW_HIT_RATIO_MIN_REQUESTS; round += 1) {
+      // 每次换一份 system：前缀真的作废（这是「翻面」的定义域）
+      const opts = leadOptions(`${LEAD_SYSTEM}\n\n（第 ${round} 次装配）`);
+      for await (const _chunk of ka4.handleStream(opts, () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    }
+    check('命中率告警：前缀确实变了时才断言「前缀在翻面」（正对照，证明上面那条不是空话）', () => {
+      if (alerts.length !== 1) return `alerts=${alerts.length}`;
+      if (!alerts[0].includes('前缀确实在翻面')) return `前缀真变了却没这么说：${alerts[0].slice(0, 200)}`;
+      if (!alerts[0].includes('变了')) return `没给出变了几次的数字：${alerts[0].slice(0, 200)}`;
+      if (!alerts[0].includes('cache-prefix-audit')) return '翻面分支必须给出可执行的排查命令';
+      return true;
+    });
+    ka4.detach('test-done');
+  })();
+
+  // H) 换线清零：A 线路上翻面过，切到 B 线路（前缀稳定）后，B 的告警**不许**沿用 A 的翻面历史。
+  //    这是我在同一次改动里自己引入的口子：stats 是整条保活生命周期累加的，
+  //    不清零就会把「新线路前缀很稳、只是不报缓存」判成「前缀在翻面」——同一个误报换个方向复发。
+  await (async () => {
+    timers.length = 0;
+    const alerts = [];
+    const ka5 = cache.createKeepalive({
+      log: () => {}, note: () => {},
+      alert: (message) => alerts.push(message),
+      llmOf: () => llmStub,
+      waitersOf: () => 0,
+      overridesOf: () => ({ 'our-free-model/space-bunny-free': { mode: 'on' }, 'our-free-model/other-free': { mode: 'on' } }),
+      leadMarker: playbook.LEAD_MARKER,
+      teammateMarker: playbook.TEAMMATE_MARKER,
+      now: () => clock,
+      setTimeoutFn: (callback, delay) => { const handle = { callback, delay, unref() {} }; timers.push(handle); return handle; },
+      clearTimeoutFn: (handle) => { const at = timers.indexOf(handle); if (at >= 0) timers.splice(at, 1); },
+      random: () => 0.5,
+    });
+    ka5.attach({ agentId: leadAgent.id, provider: 'our-free-model', model: 'space-bunny-free' });
+    llmUsage = { inputTokens: 500, cacheReadTokens: 0, outputTokens: 1 };
+    const routeOptions = (model, system) => ({ ...leadOptions(system), model });
+    // A 线路：每次都换 system（翻面 12 次），12 次请求不足以触发告警
+    for (let round = 0; round < 13; round += 1) {
+      for await (const _chunk of ka5.handleStream(routeOptions('space-bunny-free', `${LEAD_SYSTEM}\n\nA${round}`), () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    }
+    const afterA = ka5.stats().stats;
+    check('换线清零（前置）：A 线路上确实累计到了翻面样本', () => {
+      if (!(afterA.prefixChanges > 0)) return `A 线路上 prefixChanges=${afterA.prefixChanges}（夹具没造出翻面）`;
+      if (alerts.length !== 0) return `A 线路不该在这时候告警（请求数不足 20），实得 ${alerts.length} 条`;
+      return true;
+    });
+    // B 线路：前缀完全稳定，补到够 20 次请求
+    for (let round = 0; round < 20; round += 1) {
+      for await (const _chunk of ka5.handleStream(routeOptions('other-free', LEAD_SYSTEM), () => fakeStream(llmUsage))) { /* 消费掉 */ }
+    }
+    const afterB = ka5.stats().stats;
+    check('换线清零：切到新线路后，前缀计数不许沿用上一条线路的历史', () => {
+      if (alerts.length !== 1) return `alerts=${alerts.length}`;
+      if (afterB.prefixChanges !== 0) return `B 线路的 prefixChanges=${afterB.prefixChanges}（应为 0：它的 system 一次都没变）`;
+      if (alerts[0].includes('前缀确实在翻面')) return `B 线路前缀稳定，却被判成翻面：${alerts[0].slice(0, 200)}`;
+      if (!alerts[0].includes('一次都没变')) return `没识别出 B 线路前缀稳定：${alerts[0].slice(0, 200)}`;
+      return true;
+    });
+    ka5.detach('test-done');
   })();
 
   offObserver();
