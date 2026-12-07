@@ -673,7 +673,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:2984）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3095）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -3321,6 +3321,85 @@ function functionBodyOf(source, needle) {
     }
   });
 
+  await check('右侧共享任务板：全量任务常驻可展开、归属可点、指纹含任务内容（2026-12-07 用户需求）', () => {
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+    // ① 构件只有一份（画/重画都走它）：缺了就等于这一栏根本没画。
+    assert.ok(/function wsTaskBoard\(state\)/.test(src), '缺 wsTaskBoard（共享任务板没有唯一渲染入口）');
+    // ② 必须真的被画到：wsRender 末尾要调它（否则建了容器永远是空白）。
+    const renderFn = src.slice(src.indexOf('function wsRender(state)'), src.indexOf('function canvasAppend('));
+    assert.ok(renderFn.includes('wsTaskBoard(state)'), 'wsRender 没调 wsTaskBoard：任务板永远是空白');
+    // ③ 容器必须挂在 .dat-ws 子树里，且与画布**并排**（叠在画布上会被 wsFit 算漏宽度）。
+    assert.ok(src.includes("const bodyEl = document.createElement('div'); bodyEl.className = 'ws-body'"),
+      '没有 ws-body 容器（任务板与画布没有并排的父节点）');
+    assert.ok(src.includes('bodyEl.append(stageEl, taskBoard)'), '任务板没有与 stageEl 并排挂进 bodyEl');
+    assert.ok(src.includes('root.append(top, bodyEl, legendEl, statusEl, maskEl, drawer)'),
+      'bodyEl 没有挂进 root（任务板会脱离 .dat-ws 作用域，CSS 全失效）');
+    // ④ 展开状态必须住在 state 里，不能只写在 DOM 上（每轮重建会把用户展开打回去）。
+    assert.ok(src.includes('taskBoard, taskBoardOff: false, taskOpen: new Set(),'),
+      '展开状态没登记进工作区状态（每轮重建后用户的展开会丢）');
+    // ⑤ 归属可点 → 打开那名队员的抽屉；且必须 stopPropagation（点名字不该顺带展开卡片）。
+    assert.ok(src.includes('event.stopPropagation()') && src.includes('wsOpenDrawer(state, node)'),
+      '任务行的 @名字 没有接上「打开该队员对话」');
+    // ⑥ 正文走 markdown（任务书是 markdown，textContent 直出会全是裸符号）。
+    assert.ok(src.includes("md.innerHTML = wsMarkdown(description)"),
+      '任务书正文没走 wsMarkdown（用户 2026-10-09 报的「乱码」同款）');
+    // ⑦ 指纹必须含任务**内容**，只数条数会让状态原地变化时任务板永不刷新。
+    const fp = src.slice(src.indexOf('function wsFingerprint(graph)'), src.indexOf('async function wsLoad('));
+    assert.ok(fp.includes('t?.status') && fp.includes('t?.revision') && fp.includes('t?.subject'),
+      'wsFingerprint 只数了任务条数：pending→completed 时指纹不变，任务板停在旧状态');
+    // ⑧ 「读不到」与「确认是空的」必须画成两句不同的话（否则降级被当成 0 条）。
+    assert.ok(src.includes("code === 'tasksReadFailed'"), '任务板没区分「读取失败」与「确认没有任务」');
+    // ⑨ 首帧骨架：openWorkspace 建好 state 后**立刻**画一次（不是等第一次回包）。
+    //    判据落在 openWorkspace 体内（ws.root = root / ws.state = state 之后那一行），
+    //    不许只写在 wsRender 里 —— 那是数据到了之后才走的路。
+    const openFn = src.slice(src.indexOf('function openWorkspace(sessionId)'), src.indexOf('function wsRelanguage()'));
+    assert.ok(/ws\.state = state[\s\S]{0,600}wsTaskBoard\(state\)/u.test(openFn),
+      'openWorkspace 没在首帧画一次任务板：数据到达前右侧是纯空白（用户会以为这一栏坏了）');
+    // ⑩ 任务板内的 markdown 字号必须收一档：.md 那套是按 620px 抽屉定的
+    //    （h1 19px / h2 16.5px），照搬到最宽 380px 的栏里会把每个小节标题顶成两行大字。
+    assert.ok(/\.dat-ws \.ws-tasks \.dt h1,\.dat-ws \.ws-tasks \.dt h2/u.test(src),
+      '任务板里的 .md 没有单独收字号（抽屉的 19px 标题会占掉整栏）');
+    // ⑪ 顶栏按钮不许被 flex 压到折行（2026-12-07 加第六颗按钮时实测 1024 视口高 47px）。
+    assert.ok(/\.dat-ws \.ws-btn\{[^}]*white-space:nowrap;flex:none/u.test(src),
+      'ws-btn 缺 white-space:nowrap/flex:none：窄窗口下按钮被压扁、中文折成两行');
+    // ⑫ 双语字典：新键 zh + en 各一份（缺一则另一语言界面吐键名）。
+    for (const key of ['wsTasks', 'wsTasksOff', 'wsTasksOn', 'wsTasksEmpty', 'wsTasksUnavailable',
+      'wsTasksHint', 'wsTasksOwner', 'wsTasksUnowned', 'wsTasksDeps', 'wsTasksRev', 'wsTasksScopes',
+      'wsTasksAcceptance', 'wsTasksEvidence', 'wsTasksGroupLive', 'wsTasksGroupDone', 'wsTasksGroupDeleted']) {
+      const dup = src.split(key + ':').length - 1;
+      assert.equal(dup, 2, `${key} 应在 zh/en 两张表各出现一次，实际 ${dup} 次`);
+    }
+  });
+
+  await check('共享任务板：分组把「还没干完的」排在最前，已删除沉底（用户看的是还剩什么）', () => {
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+    const fn = src.slice(src.indexOf('function wsTaskBoard(state)'), src.indexOf('function wsLegend(state)'));
+    assert.ok(fn.length > 1000, 'wsTaskBoard 找不到了（结构变了，同步这条闸门）');
+    // 分组次序是代码事实：活 → 已完成 → 已删除。反过来会让 20 条已完成把待派压到看不见。
+    const liveAt = fn.indexOf("tones: ['in_progress', 'pending']")
+    const doneAt = fn.indexOf("tones: ['completed']")
+    const goneAt = fn.indexOf("tones: ['deleted']")
+    assert.ok(liveAt > 0 && doneAt > liveAt && goneAt > doneAt,
+      '分组次序漂了：必须「进行中/待派 → 已完成 → 已删除」（实际 live=' + liveAt + ' done=' + doneAt + ' gone=' + goneAt + '）');
+    // 组内保持官方 listTasks 的创建序（不许再排序：那会和服务端口径分叉）。
+    assert.ok(!/rows\.sort\(/.test(fn), '组内不许再排序：官方 listTasks 的契约就是数字创建序');
+    // 点卡片切换展开；再点一次收起（与 DAG 聚焦同一条「再点取消」的交互纪律）。
+    assert.ok(fn.includes('state.taskOpen.has(taskId)') && fn.includes('state.taskOpen.delete(taskId)'),
+      '卡片没有「再点一次收起」的切换');
+  });
+
+  await check('flatText：任务标题压成一行（换行会把单行标题的省略号提前到握手行）', async () => {
+    const mod = await load('graph.js');
+    assert.equal(typeof mod.flatText, 'function', 'graph.js 没导出 flatText（任务标题压平没有唯一实现）');
+    assert.equal(mod.flatText('  a\n\tb  '), 'a b', '换行/制表/首尾空白都要压成一个空格');
+    assert.equal(mod.flatText('a   b'), 'a b', '连续空格要压成一个');
+    assert.equal(mod.flatText(undefined), 'undefined', '非字符串按 String() 处理（不许抛错：它在轮询路径上）');
+    // taskTipOf 必须走它（两份实现迟早分叉）。
+    const gsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'graph.js'), 'utf8');
+    const tip = gsrc.slice(gsrc.indexOf('function tasksOf(mine, limit)'), gsrc.indexOf('export function reconcileTasks'));
+    assert.ok(tip.includes('flatText(task.id)') && tip.includes('flatText(task.subject)'),
+      'tasksOf 没走 flatText（标题里的换行会进悬停提示）');
+  });
   console.log('');
   console.log('lib/status-pump.js（状态文件落盘的串行 pass 泵，deepseek Passes.pump 语义）');
 

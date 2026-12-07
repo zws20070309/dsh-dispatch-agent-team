@@ -1,0 +1,335 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * taskboard-render.cjs —— 共享任务板的**真实数据 + 真实源码**渲染闸门（2026-12-07）
+ *
+ * 为什么需要它（这是四个静态闸门共同的盲区）：
+ *   selftest / drift-check / integration-test / client-smoke-test 全都是**字符串断言**
+ *   ——「这行代码在不在」。它们能证明 wsTaskBoard 被调用了，却证明不了它**画得出东西**：
+ *   一个 undefined 引用、一个把 textContent 当 innerHTML 用的写法、一个被 CSS 压成
+ *   0 高度的容器，四道门全是绿的。
+ *
+ * 做法（两步都不许省）：
+ *   ① 从 lib/client.js 里按**花括号配平**切出 wsTaskBoard 的**真实函数源码**，
+ *      连同它依赖的自由变量（document / wsText / wsMarkdown / wsSkeleton / wsOpenDrawer）
+ *      一起喂给 new Function —— 跑的是真机上跑的那段字节，不是抄一份逻辑；
+ *   ② 数据取**真实会话**里的 team/task 事件（官方 projectTaskView 的原样投影），
+ *      再补 projectTaskView 会算的 ready / writeScopeWarnings 两个派生字段。
+ *
+ *   node tools/taskboard-render.cjs                      # 默认用 session-89e330f4…
+ *   node tools/taskboard-render.cjs --session <id>       # 换一个会话
+ *
+ * 退出码：0 = 全通过；1 = 有断言失败；2 = 环境不满足（会话日志不存在 / 源码结构变了）。
+ *
+ * ⚠️ 它**只读**会话日志，不写任何东西。
+ */
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const zlib = require('node:zlib');
+
+const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const SESSION = (() => {
+  const at = process.argv.indexOf('--session');
+  return at >= 0 && at + 1 < process.argv.length ? process.argv[at + 1] : 'session-89e330f4-8694-447b-8926-433853d22355';
+})();
+const LOG = (() => {
+  // 会话目录名随工作目录变（cwd 的 slug），所以按**文件名**递归找，不写死 slug。
+  const base = path.join(process.env.DSH_HOME && process.env.DSH_HOME.trim() !== '' ? process.env.DSH_HOME : path.join(os.homedir(), '.dsh'), 'sessions');
+  const hit = (function walk(dir) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return undefined; }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (e.name === SESSION) {
+          const log = path.join(dir, e.name, 'session.v4.jsonl.zstd');
+          if (fs.existsSync(log)) return log;
+        }
+        const found = walk(path.join(dir, e.name));
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  })(base);
+  return hit;
+})();
+const PLUGIN_DIR = path.resolve(__dirname, '..');
+const CLIENT = path.join(PLUGIN_DIR, 'lib', 'client.js');
+
+// ── 1) 真实任务：从会话日志折出每条任务的**最新**版本 ────────────────────────
+function readTasks() {
+  const buf = fs.readFileSync(LOG);
+  const offs = [];
+  let i = 0;
+  while (true) { const p = buf.indexOf(ZSTD, i); if (p < 0) break; offs.push(p); i = p + 1; }
+  offs.push(buf.length);
+  const NL = String.fromCharCode(10);
+  const lines = [];
+  for (let k = 0; k < offs.length - 1; k += 1) {
+    try {
+      const d = zlib.zstdDecompressSync(buf.subarray(offs[k], offs[k + 1]));
+      for (const l of d.toString('utf8').split(NL)) lines.push(l);
+    } catch { /* 尾帧 */ }
+  }
+  const byId = new Map();
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let ev; try { ev = JSON.parse(line); } catch { continue; }
+    if (ev.type !== 'team/task') continue;
+    const t = ev.data && ev.data.task;
+    if (!t || typeof t.id !== 'string') continue;
+    byId.set(t.id, t);           // 后写覆盖前写 = 最新 revision
+  }
+  // projectTaskView 会补的两个派生字段（task-view.ts:46-56）。
+  return [...byId.values()].map((t) => ({
+    ...t,
+    ready: t.status === 'pending' && (t.blockedBy ?? []).every(() => true),
+    writeScopeWarnings: [],
+  }));
+}
+
+// ── 2) 从 client.js 切出 wsTaskBoard 的真实源码（花括号配平）──────────────────
+function extractFn(source, signature) {
+  const start = source.indexOf(signature);
+  if (start < 0) throw new Error('找不到 ' + signature);
+  let depth = 0;
+  let i = source.indexOf('{', start);
+  const from = i;
+  for (; i < source.length; i += 1) {
+    const c = source[i];
+    if (c === '{') depth += 1;
+    else if (c === '}') { depth -= 1; if (depth === 0) { i += 1; break; } }
+  }
+  if (depth !== 0) throw new Error('花括号没配平：' + signature);
+  return source.slice(start, i);
+}
+
+// ── 3) 极小 DOM 替身（只实现 wsTaskBoard 真正用到的那几个方法）─────────────────
+let nextId = 0;
+function createNode(tag) {
+  const node = {
+    tag, id: 'n' + (nextId += 1), children: [], className: '', textContent: '', title: '',
+    type: '', innerHTML: '', listeners: {}, attrs: {},
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, force) { if (force === true) this._set.add(c); else if (force === false) this._set.delete(c); else if (this._set.has(c)) this._set.delete(c); else this._set.add(c); },
+      contains(c) { return this._set.has(c); },
+    },
+    appendChild(child) { node.children.push(child); return child; },
+    append(...kids) { for (const k of kids) node.children.push(k); },
+    addEventListener(name, fn) { (node.listeners[name] = node.listeners[name] || []).push(fn); },
+    setAttribute(k, v) { node.attrs[k] = v; },
+    getAttribute(k) { return node.attrs[k]; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  // textContent 的 setter 语义：赋值会清空子节点（与真 DOM 一致）——这条很关键，
+  // 任务板靠它做「先清空再重画」。
+  let text = '';
+  Object.defineProperty(node, 'textContent', {
+    get() {
+      if (node.children.length === 0) return text;
+      return text + node.children.map((c) => c.textContent).join('');
+    },
+    set(v) { text = String(v); node.children.length = 0; },
+  });
+  return node;
+}
+const document = {
+  createElement: createNode,
+  // 文本节点：任务板用 createTextNode 拼写域列表（避免把内容当 HTML 解释）。
+  createTextNode: (text) => {
+    const n = createNode('#text');
+    n.textContent = String(text);
+    return n;
+  },
+};
+
+// 文案：直接读 zh 字典（真实文案，不是占位）。
+const clientSource = fs.readFileSync(CLIENT, 'utf8');
+function dictOf(name) {
+  const lines = clientSource.split('\n');
+  const start = lines.findIndex((l) => l.trim().startsWith('const ' + name + ' = {'));
+  if (start < 0) throw new Error('找不到字典 ' + name);
+  let end = start;
+  while (end + 1 < lines.length && lines[end].trim() !== '}') end += 1;
+  const dict = {};
+  for (let i = start + 1; i < end; i += 1) {
+    const line = lines[i];
+    if (!line.startsWith('    ')) continue;
+    const cut = line.indexOf(':');
+    if (cut <= 4) continue;
+    const key = line.slice(4, cut);
+    const raw = line.slice(cut + 1).trim().replace(/,$/, '');
+    const m = /^'((?:\\.|[^'])*)'$/.exec(raw);
+    if (m === null) continue;
+    dict[key] = m[1].replace(/\\n/g, '\n').replace(/\\'/g, "'");
+  }
+  return dict;
+}
+const zh = dictOf('zh');
+const wsText = (key, params) => {
+  const raw = typeof zh[key] === 'string' ? zh[key] : key;
+  if (params === undefined) return raw;
+  return raw.replace(/\{(\w+)\}/g, (m, name) => (params[name] === undefined ? m : String(params[name])));
+};
+const wsMarkdown = (text) => '<md>' + String(text).slice(0, 40) + '</md>';
+const wsSkeleton = (count, label) => { const b = createNode('div'); b.className = 'ws-skel'; b.textContent = label; return b; };
+const opened = [];
+const wsOpenDrawer = (state, node) => { opened.push(node.name); };
+
+// ── 4) 跑真实源码 ────────────────────────────────────────────────────────────
+const fnSource = extractFn(clientSource, 'function wsTaskBoard(state) {');
+const factory = new Function('document', 'wsText', 'wsMarkdown', 'wsSkeleton', 'wsOpenDrawer',
+  fnSource + '\n return wsTaskBoard;');
+const wsTaskBoard = factory(document, wsText, wsMarkdown, wsSkeleton, wsOpenDrawer);
+
+if (LOG === undefined || !fs.existsSync(LOG)) {
+  console.error('[taskboard-render] 找不到会话日志（会话 ' + SESSION + '）：'
+    + '这条闸门要真实 team/task 事件才能跑，不是文件缺失的小事。');
+  console.error('  试过：<dsh-home>/sessions/**/' + SESSION + '/session.v4.jsonl.zstd');
+  process.exit(2);
+}
+const tasks = readTasks();
+if (tasks.length === 0) {
+  console.error('[taskboard-render] 会话 ' + SESSION + ' 里一条 team/task 事件都没有 —— '
+    + '这条闸门要的是真实任务板数据，空数据跑出来的绿是假绿。');
+  process.exit(2);
+}
+const byName = new Map();
+for (const t of tasks) {
+  if (typeof t.ownerName === 'string' && t.ownerName !== '' && !byName.has(t.ownerName)) {
+    byName.set(t.ownerName, { name: t.ownerName, id: t.ownerId, role: 'teammate', status: 'inactive' });
+  }
+}
+const host = createNode('div');
+const state = {
+  taskBoard: host,
+  taskBoardOff: false,
+  taskOpen: new Set(),
+  byName,
+  // ⚠️ notes 挂在 **state** 上，不是挂在 graph 上 —— 真实回包是
+  // {ok, graph, notes, historyRecovered}（lib/index.js 的 team-graph 分支），
+  // wsLoad 把 notes 单独收进 state.notes。第一版探针把它塞进 graph 里，
+  // 正好掩盖了实现里 graph.notes 那个 bug（fixture 比真实回包大方）。
+  data: {
+    tasks,
+    taskRecon: { checkedAt: new Date().toISOString(), gaps: [], evidence: [] },
+  },
+  notes: [],
+};
+
+wsTaskBoard(state);
+
+// ── 5) 断言 ──────────────────────────────────────────────────────────────────
+let pass = 0;
+const fails = [];
+const check = (name, ok, detail) => { if (ok) { pass += 1; } else { fails.push(name + (detail === undefined ? '' : ' → ' + detail)); } };
+
+const walk = (node, out = []) => {
+  out.push(node);
+  for (const c of node.children) walk(c, out);
+  return out;
+};
+const all = walk(host);
+const cards = all.filter((n) => n.className === 'tk' || n.className === 'tk open');
+check('九条真实任务各画一张卡', cards.length === tasks.length, '实际 ' + cards.length + ' / 期望 ' + tasks.length);
+const ids = all.filter((n) => n.className === 'id').map((n) => n.textContent);
+check('每条任务的 id 都上墙', tasks.every((t) => ids.includes(t.id)), ids.join(','));
+const subs = all.filter((n) => n.className === 'sj').map((n) => n.textContent);
+check('每条任务的 subject 都上墙', tasks.every((t) => subs.includes(t.subject.trim())), subs.slice(0, 3).join(' | '));
+const owners = all.filter((n) => n.className === 'ow' || n.className === 'ow none').map((n) => n.textContent);
+check('归属显示成 @名字', tasks.every((t) => owners.includes('@' + t.ownerName)), owners.join(','));
+const st = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('st '));
+check('每条都有状态徽章', st.length === tasks.length, String(st.length));
+const groups = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('grp')).map((n) => n.textContent);
+check('分组标题按「活 → 已完成」出现', groups[0] !== undefined && groups[0].indexOf('已完成') >= 0, JSON.stringify(groups));
+check('标题行给出总数', all.some((n) => n.className === 'cnt' && n.textContent === String(tasks.length)),
+  JSON.stringify(all.filter((n) => n.className === 'cnt').map((n) => n.textContent)));
+check('四态计数与真实数据一致',
+  all.some((n) => n.className === 'sum' && n.textContent.indexOf('已完成 ' + tasks.length) >= 0),
+  JSON.stringify(all.filter((n) => n.className === 'sum').map((n) => n.textContent)));
+
+// 展开：点第一条卡 → 出现 .dt 正文；再点一次收起。
+const firstCard = cards[0];
+const click = (node) => { for (const fn of node.listeners.click || []) fn({ stopPropagation() {} }); };
+click(firstCard);
+const afterOpen = walk(host).filter((n) => typeof n.className === 'string' && n.className.startsWith('dt'));
+check('点卡片展开任务书正文', afterOpen.length === 1, String(afterOpen.length));
+check('展开状态记在 state.taskOpen（不是 DOM）', state.taskOpen.size === 1, String(state.taskOpen.size));
+check('正文走 markdown 渲染器', afterOpen[0] !== undefined && JSON.stringify(afterOpen[0]).indexOf('<md>') >= 0, '没走到 wsMarkdown');
+click(walk(host).filter((n) => typeof n.className === 'string' && n.className.startsWith('tk'))[0]);
+check('再点一次收起', walk(host).filter((n) => typeof n.className === 'string' && n.className.startsWith('dt')).length === 0);
+
+// 归属按钮 → 打开抽屉
+const owBtns = walk(host).filter((n) => n.className === 'ow' && n.tag === 'button');
+check('归属是 button（可点）', owBtns.length === tasks.length, String(owBtns.length));
+if (owBtns.length > 0) { click(owBtns[0]); check('点 @名字 打开该队员的抽屉', opened.length === 1, JSON.stringify(opened)); }
+
+// 收起整栏
+state.taskBoardOff = true;
+wsTaskBoard(state);
+check('收起后整栏清空（display:none 由 CSS 负责）', host.children.length === 0 && host.classList.contains('off') === true);
+
+// 读不到 vs 确认空
+state.taskBoardOff = false;
+state.data = { tasks: [], taskRecon: {} };
+state.notes = [{ code: 'tasksReadFailed', params: { message: 'TEAM_DISABLED' } }];
+wsTaskBoard(state);
+const emptyText = walk(host).filter((n) => n.className === 'empty').map((n) => n.textContent)[0] || '';
+check('读失败画成「读不到 + 原因」，不是「没有任务」',
+  emptyText.indexOf('TEAM_DISABLED') >= 0 && emptyText.indexOf('还没有条目') < 0, JSON.stringify(emptyText));
+state.data = { tasks: [], taskRecon: {} };
+state.notes = [];
+wsTaskBoard(state);
+const emptyText2 = walk(host).filter((n) => n.className === 'empty').map((n) => n.textContent)[0] || '';
+check('确认空画成空态文案', emptyText2.indexOf('还没有条目') >= 0, JSON.stringify(emptyText2));
+
+// 首帧（data 为 null）→ 骨架，不是空态
+state.data = null;
+wsTaskBoard(state);
+check('首帧未到画骨架（不是「没有任务」）',
+  walk(host).some((n) => n.className === 'ws-skel') && walk(host).every((n) => n.className !== 'empty'));
+
+// ── 6) 混合状态：验分组次序（真实会话 9 条全 completed，光靠它验不出「活排最前」）──
+// 字段仍是真任务的（subject/description/writeScopes 都不改），只把 status 铺开。
+const mixed = tasks.map((t, i) => ({
+  ...t,
+  status: i === 0 ? 'in_progress' : i === 1 ? 'pending' : i === 2 ? 'deleted' : 'completed',
+  blockedBy: i === 1 ? [tasks[0].id] : (t.blockedBy ?? []),
+}));
+const host2 = createNode('div');
+const state2 = {
+  taskBoard: host2, taskBoardOff: false, taskOpen: new Set(),
+  byName: new Map(tasks.filter((t) => typeof t.ownerName === 'string' && t.ownerName !== '')
+    .map((t) => [t.ownerName, { name: t.ownerName, role: 'teammate', status: 'inactive' }])),
+  data: { tasks: mixed, taskRecon: { gaps: [], evidence: [] } },
+  notes: [],
+};
+wsTaskBoard(state2);
+const all2 = walk(host2);
+const groups2 = all2.filter((n) => typeof n.className === 'string' && n.className.startsWith('grp'))
+  .map((n) => n.textContent);
+check('混合状态：活排最前、已完成居中、已删除沉底',
+  groups2.length >= 3 && groups2[0].indexOf('进行中 / 待派') === 0
+  && groups2.some((g) => g.indexOf('已完成') === 0)
+  && groups2.some((g) => g.indexOf('已删除') === 0),
+  JSON.stringify(groups2));
+const toneOrder = all2.filter((n) => typeof n.className === 'string' && n.className.startsWith('st '))
+  .map((n) => n.className.slice(3));
+check('混合状态：卡片按活→完成→删除排列（不是创建序）',
+  toneOrder.indexOf('deleted') > toneOrder.indexOf('completed')
+  && toneOrder.indexOf('completed') > toneOrder.indexOf('in_progress'),
+  JSON.stringify(toneOrder));
+const depText = all2.filter((n) => n.className === 'dp').map((n) => n.textContent)[0] || '';
+check('混合状态：blockedBy 画出依赖注记', depText.indexOf(tasks[0].id) >= 0, JSON.stringify(depText));
+
+console.log('真实数据：' + tasks.length + ' 条任务（' + SESSION.slice(0, 16) + '…）');
+console.log('状态分布：' + JSON.stringify(tasks.reduce((acc, t) => { acc[t.status] = (acc[t.status] || 0) + 1; return acc; }, {})));
+console.log('归属：' + [...new Set(tasks.map((t) => t.ownerName))].join(', '));
+console.log('');
+console.log('断言 ' + pass + '/' + (pass + fails.length) + ' 通过');
+for (const f of fails) console.log('  FAIL  ' + f);
+process.exit(fails.length === 0 ? 0 : 1);

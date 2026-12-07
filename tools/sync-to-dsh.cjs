@@ -107,6 +107,8 @@ const FILES = [
   'tools/ops-mount-check.mjs',
   'tools/integration-test.cjs',
   'tools/client-smoke-test.cjs',
+  // 2026-12-07：共享任务板的「真实数据 + 真实源码」渲染闸门（已安装副本里也要能跑）。
+  'tools/taskboard-render.cjs',
   'tools/emergency-disable.cjs',
   'tools/install.cjs',
   'tools/repair.cjs',

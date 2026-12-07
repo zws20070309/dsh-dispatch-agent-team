@@ -635,10 +635,17 @@ node tools/selftest.cjs           # 纯逻辑回归（零 dsh 依赖）
 node tools/drift-check.cjs        # 官方实现假设校验（升级后必跑）
 node tools/integration-test.cjs   # 真链路集成测试
 node tools/client-smoke-test.cjs  # 浏览器半渲染冒烟
+node tools/taskboard-render.cjs   # 共享任务板：真实会话数据 + 真实渲染源码
 node tools/repair.cjs             # 安装状态体检（bundles / junction / 文件齐全）
 ```
 
-> 除 `client-smoke-test` 外，其余脚本都需要先有安装期那个依赖 junction
+`taskboard-render.cjs` 是唯一一条「不是字符串断言」的闸门：它按花括号配平切出
+`lib/client.js` 里 `wsTaskBoard` 的**真实函数源码**，喂真实 DOM 替身跑一遍，数据取
+真实会话的 `team/task` 事件（默认 `session-89e330f4…`，可用 `--session <id>` 换）。
+理由：另外四道门只能证明「这行代码在」，证明不了「它画得出东西」——一个 undefined
+引用、一个把 `textContent` 当 `innerHTML` 用的写法，四道门全是绿的。
+
+> 除 `client-smoke-test` 与 `taskboard-render` 外，其余脚本都需要先有安装期那个依赖 junction
 > （也就是跑过 `repair.cjs --apply`），否则会报 `ERR_MODULE_NOT_FOUND` ——
 > 那是「还没装好」，不是插件坏了。
 
