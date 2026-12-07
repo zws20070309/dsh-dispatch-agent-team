@@ -673,7 +673,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3413）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3448）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -1629,7 +1629,7 @@ function functionBodyOf(source, needle) {
     // 背景：脚本第一版只有「前缀是否逐字节相同」的推算模型，我据此在会话里对用户说过「会话日志里
     // 没有 usage 字段，拿不到实测命中率，只能做理论分析」—— 那是**假话**：assistant/message.data.usage
     // 一直带 cacheReadTokens（本机 143 个队员会话 8603 条 assistant/message 全部带 usage、8041 条带
-    // cacheReadTokens），本包 lib/graph.js:342 的 bucketsOf 与 lib/cache.js:240 也一直在读它。
+    // cacheReadTokens），本包 lib/graph.js:359 的 bucketsOf 与 lib/cache.js:240 也一直在读它。
     const audit = require(path.join(PLUGIN_DIR, 'tools', 'cache-prefix-audit.cjs'));
     assert.equal(typeof audit.usageOf, 'function', '脚本不再导出 usageOf：实测口径又变成不可断言的了');
     assert.equal(typeof audit.summarizeSession, 'function', '脚本不再导出 summarizeSession');
@@ -3204,6 +3204,48 @@ function functionBodyOf(source, needle) {
     assert.equal(na[0].taskId, 't1');
     assert.equal(na[0].kind, 'leadNoReport');
     // 判据是 ownerName === 'lead' 而不是「有没有报告」：后者在两者之间没法区分。
+    return true;
+  });
+
+  await check('cacheReported 必须是「provider 报没报过键」，不是「值非零」（2026-12-07 用户截图）', async () => {
+    // 现场：scribe-readme 卡片上 `— cache  — hit` 两个破折号，看起来像「这条线路不报缓存」。
+    // 真机取证（最近 80 会话逐个会话数 usage 的键）：trae / deepseek-v4.1-flash 的 28 个会话
+    // **28/28 都带 cacheReadTokens 键**（keyAbsent 全 0），其中 8 个报过非零
+    // ⇒ 这条线路**支持**缓存上报；那 20 个「整场全 0」是**真的没命中**。
+    // 破折号把真实信息抹掉了。真·没测量是另一种形状：usage 里完全**没有**这两个键（3/60 个会话）。
+    // 这两件事必须分开断言，否则「按值判」这个 bug 会换一种写法再回来。
+    const mod = await load('graph.js');
+    const statsOf = (usages) => mod.foldEvents(mod.emptyStats(), usages.map((u, i) => ({
+      type: 'assistant/message', seq: i, time: 1000 + i, data: { turn: 1, step: i, usage: u },
+    })));
+    const nodeOfStats = (st) => mod.buildGraph({
+      leadId: 'L', leadName: 'lead', members: [], tasks: [], profileOf: undefined,
+      statsBySession: new Map([['L', st]]),
+    }).nodes.find((n) => n.role === 'lead');
+    // ① 报了键、值是 0 → cacheReported 必须 true（这条就是现场）
+    const zeroHit = nodeOfStats(statsOf([{ inputTokens: 1000, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0 }]));
+    assert.equal(zeroHit.cacheReported, true, '报了 cache 键但值全 0 ⇒ 必须算「报过」（真·没命中，不是没测量）');
+    assert.equal(zeroHit.cacheHit, 0, '报到键、值全 0 时 cacheHit 是 0（而不是被抹成没有）');
+    // ② usage 里根本没有这两个键 → 这才是「没测量」
+    const noKey = nodeOfStats(statsOf([{ inputTokens: 1000, outputTokens: 50 }]));
+    assert.equal(noKey.cacheReported, false, 'usage 里没有 cache 键 ⇒ cacheReported false（这条线路不报缓存）');
+    // ③ 只有 cacheWriteTokens 键（值为 0）也算报了 —— 两个键任一在即算
+    const writeOnly = nodeOfStats(statsOf([{ inputTokens: 1000, outputTokens: 50, cacheWriteTokens: 0 }]));
+    assert.equal(writeOnly.cacheReported, true, '只有 cacheWriteTokens 键也算报了');
+    // ④ 有非零值当然也算（回归，别把老行为改坏）
+    const hit = nodeOfStats(statsOf([{ inputTokens: 100, outputTokens: 50, cacheReadTokens: 900, cacheWriteTokens: 0 }]));
+    assert.equal(hit.cacheReported, true);
+    assert.ok(Math.abs(hit.cacheHit - 0.9) < 1e-9, 'cacheHit 应为 0.9，实际 ' + hit.cacheHit);
+    // ⑤ 一场里只要有一条报过键，整场就算报过（后续缺键的条目不许把它翻回 false）
+    const mixed = nodeOfStats(statsOf([
+      { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      { inputTokens: 1000, outputTokens: 10 },
+      { inputTokens: 1000, outputTokens: 10 },
+    ]));
+    assert.equal(mixed.cacheReported, true, '只要有一条报过键，整场算报过');
+    // ⑥ 反过来：缺键的条目不许把 a）的结论抬高成「有值」——cacheHit 仍必须按四桶算
+    const miss = nodeOfStats(statsOf([{ inputTokens: 500, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 }]));
+    assert.equal(miss.cacheHit, 0, '零命中时 cacheHit 必须是 0，不是被抹掉');
     return true;
   });
 

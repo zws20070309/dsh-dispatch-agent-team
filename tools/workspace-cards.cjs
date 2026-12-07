@@ -293,6 +293,52 @@ const node = (over = {}) => ({
 });
 const stateFor = (over = {}) => ({ byName: new Map(), taskOpen: new Set(), notes: [], taskBoard: createNode('div'), statusEl: createNode('div'), ...over });
 
+// ⓪-sid 会话 ID 显示与复制（2026-12-07 用户要求：工作区里要能复制会话 ID）
+// 判据必须落在**真实函数**上：显示串的省略方式错了会让两个会话看起来一样（用户会复制错的），
+// 而复制本身错了（复制到缩短值）是更严重的一类 —— 所以两条都要断言。
+const sidSrc = extractFn(clientSource, 'function wsSidLabel(id) {');
+const wsSidLabel = new Function(sidSrc + '\nreturn wsSidLabel;')();
+const FULL = 'session-89e330f4-8694-447b-8926-433853d22355';
+const label = wsSidLabel(FULL);
+check('会话 ID 显示串保留 session- 前缀', label.indexOf('session-') === 0, label);
+// 尾巴 8 位必须保留 —— uuid 前几位常常相同，末几位才是区分度。
+check('会话 ID 显示串保留末尾 8 位（区分度最高那段）', label.slice(-8) === FULL.slice(-8), label);
+check('会话 ID 显示串中间省略（不许原样铺满顶栏）', label.indexOf('…') > 0 && label.length < FULL.length, label);
+// 两个只有末尾不同的 ID，显示串必须不同（否则用户会复制错）
+const a1 = wsSidLabel('session-11111111-1111-1111-1111-111111111111');
+const a2 = wsSidLabel('session-11111111-1111-1111-1111-222222222222');
+check('末位不同的两个 ID 显示串必须不同', a1 !== a2, a1 + ' vs ' + a2);
+check('短 id 原样显示（没什么可省略）', wsSidLabel('session-abcd') === 'session-abcd', wsSidLabel('session-abcd'));
+check('空 id 返回空串', wsSidLabel('') === '' && wsSidLabel(undefined) === '');
+// 顶栏必须真的把它 append 进去，且复制的是**原文整串**（不是 label）
+const openFn = extractFn(clientSource, 'function openWorkspace(sessionId) {');
+check('顶栏把会话 ID chip 挂上去了', openFn.includes('top.append(title, sub, sid, sp,'), 'openWorkspace 的 top.append 里没有 sid');
+check('复制用的是原文 sessionId（不是缩短后的显示值）',
+  /wsWriteClipboard\(want\)/.test(openFn) && /const want = typeof sessionId === 'string'/.test(openFn),
+  '复制源不是 sessionId 原文 —— 用户会复制到 … 缩略串');
+// ⚠️ 只断言「三个键都出现过」是不够的：变异实测（把成功/失败压成同一个键）**存活过** ——
+// 因为两个键的**字面量**都还在源码里，只是不再按 ok 分叉。
+// 用户读的是那**一句话**，所以必须断言「按 ok 分叉」这个结构本身。
+// ⚠️ 判据必须钉在 **sidVal.textContent** 上。第一版写成裸的「ok === true ? A : B」，
+// 而紧邻的 `sid.title = ok === true ? … : …` 那行**也**匹配同一个正则 —— 于是把
+// `sidVal.textContent` 压成常量后，断言被 title 那行骗过（变异实测存活）。
+// 这是「断言命中了隔壁的相似代码」这一类假绿，判据要带左值。
+check('复制反馈的**文字**按 ok 分叉（成功说成功、失败说失败）',
+  /sidVal\.textContent = ok === true \? wsText\('wsSidCopied'\) : wsText\('wsSidCopyFailed'\)/.test(openFn),
+  'sidVal.textContent 没有按 ok 分叉');
+check('失败时也换 title（否则悬停还写着「点击复制」）',
+  /sid\.title = ok === true \? wsText\('wsSidCopied'\) : wsText\('wsSidCopyFailed'\)/.test(openFn));
+check('三态文案各自存在（成功/失败/空）',
+  openFn.includes("wsText('wsSidCopied')") && openFn.includes("wsText('wsSidCopyFailed')") && openFn.includes("wsText('wsSidEmpty')"));
+// 复位定时器必须**先撤再挂**：连点两次时旧定时器不撤，第二次的还原会被第一次的回调提前触发
+// （症状：连点后「已复制」一闪就没）。变异实测：把 clearTimeout 那行去掉，闸门曾存活。
+check('连点保护：挂新定时器前必须先撤旧的',
+  /if \(sidTimer !== 0\) \{ window\.clearTimeout\(sidTimer\); sidTimer = 0 \}/.test(openFn) && openFn.includes('sidReset()'),
+  'sidReset 没有真的 clearTimeout（连点会一闪就没）');
+check('没有会话 ID 时按钮禁用（点了没反应比没有按钮更糟）', /sid\.disabled = true/.test(openFn));
+check('复位定时器登记在 state 上（关窗要能撤，否则回调改已卸载节点）',
+  openFn.includes('sidReset,') && clientSource.includes('if (typeof state.sidReset === \'function\') state.sidReset()'));
+
 // ⓪ wsStateOf：Lead 的状态必须按**证据**判，不许无条件画成 running（2026-12-07 用户截图）
 // 现场：Lead 已经干完活（TODO 0/0/0、最后一轮 turn/end=completed、activityOf 返回 undefined），
 // 卡片上的点却是**蓝色脉冲**，永远不转绿。根因就是那一行 `if (node.role === 'lead') return 'running'`。
