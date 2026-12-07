@@ -202,8 +202,22 @@
 
 - 新增闸门 `tools/live-activity-e2e.cjs`：跑 `wsActivityFromEntries` / `wsLiveFingerprintOf` 的**真实源码**，
   喂官方形状的 entries，验「思考 → 生成 → 调工具」三阶段 + 起点不漂 + 指纹不被时间戳污染。**11/11**。
+- **真浏览器端到端**（不是静态断言）：把 `lib/client.js` 原样装进一个 harness 页，headless Chrome 打开，
+  在 `canvasFeeds` 里放一个实时槽（模拟官方推来 `text-delta`），等 2.2 秒看角标是否变。
+  实测结果：
 - selftest 新增一条：钉住通道存在、订阅在渲染**之前**、关闭释放、三种 delta 都认、
   指纹落在**函数体内**（不是全文搜）、tip 中英各一份。
+```
+角标检查: {"before":"思考中 | 思考中 | 思考中","after":"思考中 | 回复中 | 思考中","changed":true}
+页面上的角标文本: 思考中 | 回复中 | 思考中
+异常数: 0
+```
+
+也就是说：**持久值是「思考中」，实时槽推来 text-delta 后角标变成「回复中」** ——
+覆盖层真的在生效，而且走的是产品自己的 `onLiveChange` 重画路径（不是 harness 另画一套）。
+截图证据：`.probe-tmp/shots/ws-02-live.png`（builder-a 的角标是绿色「回复中」，
+另两张仍是蓝色「思考中」—— 颜色与文字都跟着状态走）。
+
 - 变异 **8/8 全部被杀死**（不建订阅 / 不释放 / 不认 reasoning-delta / 指纹不含实时 /
   指纹塞时间戳 / 同状态刷新起点 / 不退回画布值 / 缺 tip 文案）。
 - 过程中 client-smoke-test 抓到一次**我自己的真 bug**：重画块初次错放在模块级
