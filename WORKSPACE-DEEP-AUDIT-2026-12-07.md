@@ -122,13 +122,71 @@
 不在本插件的作用域里。本插件这边**没有可改的东西**；这一节留作取证，免得下次再从头查一遍。
 （如果用户希望我在那个工程里修，需要给出那个工程的路径 —— 它不在当前工作区内。）
 
+### 0.3c Lead 卡片永远是「蓝色脉冲」——`wsStateOf` 把它无条件画成在跑（2026-12-07 第四次真机）
+
+现场（用户截图）：Lead 已经干完活（TODO `0/0/0`、最后一次 `turn/end` 是 `completed`、
+`activityOf` 返回 `undefined`），可卡片上的状态点**一直是蓝色脉冲**，永远不转绿。
+
+**根因在渲染层，不在数据层**。先量数据（`session-89e330f4`，3,229 条事件）：
+
+| 字段 | 值 | 判读 |
+|---|---|---|
+| `openTurns.size` | **0** | 没有未闭合回合 |
+| `lastTurnEndReason` | `'completed'` | 正常收尾 |
+| `activity` / `activityOf(stats)` | `undefined` / `undefined` | 此刻没在做任何事 |
+| `turn/start` / `turn/end` | 6 / 6 | 6 轮全部闭合，最后一轮 6 completed |
+| `usage` 四桶 | out 252,948 / cacheRead 198,046,080 | 确实干了大量活（`hasUsage=true`） |
+
+按队员那套判据，这些字段**全部指向 `done`**。而 `wsStateOf` 的第一行是：
+
+    if (node.role === 'lead') return 'running'
+
+——无条件 `running`，于是 `done` 分支对 Lead **永远不可达**。
+
+**为什么当年会这么写**：Lead 节点的 `status` 在宿主侧恒为 `'active'`
+（`lib/graph.js:1269` `nodes.push(nodeOf(leadId, leadName, 'lead', { status: 'active' }))`），
+而队员拿得到域服务的 `running` / `provisioning` / `inactive`。所以「按 status 判」对 Lead 完全失效，
+当时的做法是干脆不判 —— 那是**用一个谎换另一个谎**。
+
+**修法**：Lead 改用两条**独立证据**判「在跑」，任一成立才算 running：
+
+1. `node.activity` 非空 —— 它是 `activityOf` 的产物，而 `activityOf` 会用 60 秒活体窗口把**死会话的残留动作抹掉**
+   （`lib/graph.js:791-799`），所以「有 activity」等价于「此刻活着且在做某件事」；
+2. 浏览器半的实时覆盖层有值 —— 宿主那份要等整步结算才更新（p50 ≈ 6 s），而 `wsLiveActivity` 吃的是官方
+   `eventSource` 的 transient，两者取或才不会「刚开始干活还显示绿」。
+
+两条都不成立 → **落到与队员同一套 done / failed / idle 判据**。Lead 与队员的口径就此统一。
+
+**真机验证**（真实日志 → 真实 `buildGraph` → 真实 `wsStateOf` → 真浏览器计算样式）：
+
+| 步 | 结果 |
+|---|---|
+| `wsStateOf(lead)` | `'done'`（旧代码返回 `'running'`） |
+| 真浏览器 `getComputedStyle(.ws-dot).backgroundColor` | `rgb(21, 163, 74)`（绿） |
+| `animationName` | `none`（脉冲停了） |
+
+**连锁反应逐条核过**（6 个调用点）：
+
+| 调用点 | 影响 |
+|---|---|
+| `wsNodeCard` / `wsUpdateCard` 卡片点 | **就是要改的目标**（变绿） |
+| `wsDrawerValues` 抽屉「状态」格 | 同口径变「已完成」，一致 |
+| `wsOpenDrawer` 抽屉头部点 | 同上，一致 |
+| `wsDrawWires` 派活边 `done` | 取的是 **`b`（边终点，队员端）**，Lead 在 `a` 端 —— **不受影响** |
+| `wsStatusbar` 底栏计数 | `teammates` 已 `filter(role !== 'lead')` —— **不受影响** |
+
+变异验证：退回「Lead 无条件 running」**杀死**；把 Lead 判据整段删掉（落到 idle）**也杀死**。
+
 ### 0.4 一句话
 
 工作区的**数据链是对的**（活体增量折叠 + 持久兜底 + 官方 eventSource 推送），
 **接口层没有越权**。三类问题到本批为止的状态：
 **① 数据早就有、只是没画** —— 已全部画完（§8.1）；
 **② 宿主算了但回包里没有** —— 已补齐，且追出一处更深的：对账的输入面漏了日志那条来源（§0.3 第 9 条）；
-**③ 曾判为「需要新能力」的两条（内联工具输出 / 角标字数）—— 实测都是误判，已做**（§8.4）。
+**③ 曾判为「需要新能力」的两条（内联工具输出 / 角标字数）—— 实测都是误判，已做**（§8.4）；
+**④ 判据本身写错了**（不是数据错、也不是少字段）—— 已修两处：对账只看内存账本（§0.3 第 9、13 条）、
+Lead 被无条件画成在跑（§0.3c）。第四条这个类别最值得记：两条都是**静默的**，
+一条静默为空、一条静默为一个永久的蓝点，界面都不报错。
 剩下真正需要新能力的只有「跨会话全队对话流」一条，理由见 §8.4。
 
 ---

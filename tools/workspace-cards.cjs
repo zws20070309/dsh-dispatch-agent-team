@@ -293,6 +293,37 @@ const node = (over = {}) => ({
 });
 const stateFor = (over = {}) => ({ byName: new Map(), taskOpen: new Set(), notes: [], taskBoard: createNode('div'), statusEl: createNode('div'), ...over });
 
+// ⓪ wsStateOf：Lead 的状态必须按**证据**判，不许无条件画成 running（2026-12-07 用户截图）
+// 现场：Lead 已经干完活（TODO 0/0/0、最后一轮 turn/end=completed、activityOf 返回 undefined），
+// 卡片上的点却是**蓝色脉冲**，永远不转绿。根因就是那一行 `if (node.role === 'lead') return 'running'`。
+// 判据必须能抓住「无条件 running」这个变异 —— 所以下面每条都断言**具体值**，不是「不是 running」。
+liveOverride = null;
+const leadDone = { id: 'lead', name: 'lead', role: 'lead', status: 'active', hasUsage: true, lastTime: 1790000000000, openTurns: 0, lastTurnEndReason: 'completed' };
+check('Lead 干完活 → done（不是 running）', api.wsStateOf(leadDone) === 'done', api.wsStateOf(leadDone));
+check('Lead 上一轮 error → failed（不许被绿色吞掉）',
+  api.wsStateOf({ ...leadDone, lastTurnEndReason: 'error' }) === 'failed',
+  api.wsStateOf({ ...leadDone, lastTurnEndReason: 'error' }));
+check('Lead 撞输出上限 → failed',
+  api.wsStateOf({ ...leadDone, lastTurnEndReason: 'max-tokens' }) === 'failed');
+check('Lead turn 没闭合（死在半路）→ failed',
+  api.wsStateOf({ ...leadDone, openTurns: 1 }) === 'failed');
+check('Lead 从没跑过（无 usage 无时间戳）→ idle', api.wsStateOf({ id: 'lead', name: 'lead', role: 'lead', status: 'active' }) === 'idle',
+  api.wsStateOf({ id: 'lead', name: 'lead', role: 'lead', status: 'active' }));
+// 宿主那边还在做事（activity 非空）→ running（这条不能被上一条修坏）
+check('Lead 宿主 activity=thinking → running',
+  api.wsStateOf({ ...leadDone, activity: 'thinking' }) === 'running',
+  api.wsStateOf({ ...leadDone, activity: 'thinking' }));
+// 浏览器半的实时覆盖层有值（宿主那份还没结算）→ running
+liveOverride = { kind: 'replying', since: Date.now() - 1000 };
+check('Lead 只有实时覆盖层有值 → running（不等到整步结算）',
+  api.wsStateOf({ ...leadDone, lastTurnEndReason: 'completed' }) === 'running',
+  api.wsStateOf(leadDone));
+liveOverride = null;
+// 队员侧不受影响（回归：别把 Lead 的修法溅到队员身上）
+check('队员 running 仍按 status 判', api.wsStateOf(node({ status: 'running', role: 'teammate' })) === 'running');
+check('队员 inactive + completed → done', api.wsStateOf(node({ status: 'inactive', role: 'teammate' })) === 'done',
+  api.wsStateOf(node({ status: 'inactive', role: 'teammate' })));
+
 // ① wsSplitOf 的「没有测量」判据
 const s1 = api.wsSplitOf({ runtimeMs: 100000, toolBusyMs: 30000 });
 check('wsSplitOf：70/30 → 70%', s1 !== null && s1.genPct === 70 && s1.gen === 70000 && s1.busy === 30000, JSON.stringify(s1));
