@@ -326,6 +326,39 @@ check('混合状态：卡片按活→完成→删除排列（不是创建序）'
 const depText = all2.filter((n) => n.className === 'dp').map((n) => n.textContent)[0] || '';
 check('混合状态：blockedBy 画出依赖注记', depText.indexOf(tasks[0].id) >= 0, JSON.stringify(depText));
 
+// ── 7) 多条任务：整栏必须自洽（卡片数对、分组覆盖全量）──
+// 浏览器里已实测「30 条 → list 内部滚动、底栏不被挤出视口」（.probe 截图 06）；
+// 这里补结构层：30 条一张不少、四态分组都出现、标题行的计数等于 30。
+// 为什么值得单独一条：分组是 filter 出来的，某个 status 拼错就会**静默少画**一批
+// 任务（画面上看不出来少了谁），而 count 用的又是 all.length —— 两个数字会互相矛盾。
+const many = [];
+for (let i = 0; i < 30; i += 1) {
+  const t = tasks[i % tasks.length];
+  many.push({ ...t, id: 'task-many-' + (i + 1), status: ['in_progress', 'pending', 'completed', 'deleted'][i % 4] });
+}
+const host3 = createNode('div');
+const state3 = {
+  taskBoard: host3, taskBoardOff: false, taskOpen: new Set(), byName: new Map(),
+  data: { tasks: many, taskRecon: { gaps: [], evidence: [] } }, notes: [],
+};
+wsTaskBoard(state3);
+const all3 = walk(host3);
+const cards3 = all3.filter((n) => typeof n.className === 'string'
+  && (n.className === 'tk' || n.className === 'tk open'));
+check('30 条任务一张不少（分组 filter 不许静默漏画）', cards3.length === 30, String(cards3.length));
+const ids3 = all3.filter((n) => n.className === 'id').map((n) => n.textContent);
+check('30 条任务的 id 全在（漏一条就是画面上少一行而没人知道）',
+  many.every((t) => ids3.includes(t.id)), ids3.length + ' 个 id');
+check('30 条时标题行计数 = 30',
+  all3.some((n) => n.className === 'cnt' && n.textContent === '30'),
+  JSON.stringify(all3.filter((n) => n.className === 'cnt').map((n) => n.textContent)));
+const groups3 = all3.filter((n) => typeof n.className === 'string' && n.className.startsWith('grp'))
+  .map((n) => n.textContent).filter((g) => g.indexOf(' · ') > 0);
+check('30 条时三个分组都出现且计数之和 = 30',
+  groups3.length === 3
+  && groups3.reduce((sum, g) => sum + Number(g.split(' · ')[1] || 0), 0) === 30,
+  JSON.stringify(groups3));
+
 console.log('真实数据：' + tasks.length + ' 条任务（' + SESSION.slice(0, 16) + '…）');
 console.log('状态分布：' + JSON.stringify(tasks.reduce((acc, t) => { acc[t.status] = (acc[t.status] || 0) + 1; return acc; }, {})));
 console.log('归属：' + [...new Set(tasks.map((t) => t.ownerName))].join(', '));
