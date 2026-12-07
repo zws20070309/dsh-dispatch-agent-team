@@ -28,6 +28,9 @@ let nextId = 0;
 function createNode(tag) {
   const node = {
     tag, id: 'n' + (nextId += 1), children: [], className: '', title: '', type: '',
+    // tagName 是真 DOM 契约（大写的标签名）。替身之前只有 tag，于是「这是不是 button」
+    // 这类断言写不出来 —— 那是替身太薄，补在这里而不是把断言改歪。
+    get tagName() { return String(tag).toUpperCase(); },
     innerHTML: '', listeners: {}, attrs: {}, style: {}, parentNode: null,
     classList: {
       _set: new Set(),
@@ -232,6 +235,36 @@ const wsPct = (r) => (Number.isFinite(Number(r)) ? Math.round(Number(r) * 100) :
 const wsMarkdown = (t) => '<md>' + String(t).slice(0, 40) + '</md>';
 const wsSkeleton = (count, label, row) => { const b = createNode('div'); b.className = 'ws-skel' + (row === true ? ' row' : ''); b.textContent = label; return b; };
 const wsOpenDrawer = () => {};
+// 剪贴板替身（2026-12-07）：卡片上那颗「复制会话 ID」只能靠它驱动。
+// 记录每一次写入的**原文**，并允许测试切换成功/失败 —— 否则「复制到缩略串」这类
+// 变异会假绿（替身不记内容就无从断言）。
+// ⚠️ 这个替身必须能**同步冲刷**：本闸门是同步 CJS（没有顶层 await），
+// 而产品的反馈在 .then() 里。所以替身把 pending 回调记下来，由 flushClip() 同步跑。
+let clipCalls = [];
+let clipOk = true;
+let clipPending = [];
+const wsWriteClipboard = (text) => {
+  clipCalls.push(text);
+  const ok = clipOk;
+  return { then: (fn) => { clipPending.push(() => fn(ok)); return { catch: () => {} }; } };
+};
+const flushClip = () => { const ps = clipPending; clipPending = []; for (const fn of ps) fn(); };
+// 最小 window 替身：那颗图标用 window.setTimeout 做 1.2s 复位。
+// 替身把定时器**记下来**而不是真跑 —— 测试要能断言「挂了几次、撤了几次」，
+// 而真实计时会让闸门变成 1.2 秒一轮的慢测。
+let winTimers = [];
+let winCleared = [];
+let winSeq = 0;
+const fakeWindow = {
+  setTimeout: (fn, ms) => { winSeq += 1; winTimers.push({ id: winSeq, fn, ms }); return winSeq; },
+  clearTimeout: (id) => { winCleared.push(id); },
+};
+/** 跑掉所有挂起的定时器（模拟 1.2s 过去）。 */
+const runTimers = () => {
+  const pending = winTimers.slice();
+  winTimers = [];
+  for (const t of pending) t.fn();
+};
 // 实时活动的**可控替身**（2026-12-07）：角标里「本步已生成 N 字」只能靠它驱动。
 // 写死 null 的话，那条分支永远走不到 —— 于是「角标不显示字数」这类变异会假绿。
 let liveOverride = null;
@@ -259,6 +292,7 @@ const stateOfSrc = extractFn(clientSource, 'function wsStateOf(node) {');
 const cardTipSrc = extractFn(clientSource, 'function wsCardTip(node) {');
 const profClassSrc = extractFn(clientSource, 'function wsProfPresetClass(preset) {');
 const profTipSrc = extractFn(clientSource, 'function wsProfTip(prof) {');
+const sidCopySrc = extractFn(clientSource, 'function wsSidCopyBtn(node) {');
 const cardSrc = extractFn(clientSource, 'function wsNodeCard(state, node) {');
 const updateSrc = extractFn(clientSource, 'function wsUpdateCard(state, el, node) {');
 const boardSrc = extractFn(clientSource, 'function wsTaskBoard(state) {');
@@ -266,15 +300,15 @@ const statusSrc = extractFn(clientSource, 'function wsStatusbar(state) {');
 
 const factory = new Function(
   'document', 'wsText', 'wsFmtN', 'wsFmtD', 'wsSvg', 'wsPct', 'wsMarkdown', 'wsSkeleton',
-  'wsOpenDrawer', 'wsLiveActivity', 'ACTIVITY_KINDS', 'wsToolShort', 'wsActDuration',
+  'wsOpenDrawer', 'wsLiveActivity', 'ACTIVITY_KINDS', 'wsToolShort', 'wsActDuration', 'wsWriteClipboard', 'window',
   'wsFormatClock', 'wsCtxTip', 'wsRing', 'wsRoleOf', 'wsTaskTip', 'wsTpsTip',
   splitSrc + '\n' + sparkSrc + '\n' + sparkSvgSrc + '\n' + firstTimeSrc + '\n' + actOfSrc + '\n' + actChipSrc + '\n' + drawerActSrc + '\n'
-  + liveTextKeySrc + '\n' + stateOfSrc + '\n' + cardTipSrc + '\n' + profClassSrc + '\n' + profTipSrc + '\n'
+  + liveTextKeySrc + '\n' + stateOfSrc + '\n' + cardTipSrc + '\n' + profClassSrc + '\n' + profTipSrc + '\n' + sidCopySrc + '\n'
   + cardSrc + '\n' + updateSrc + '\n' + boardSrc + '\n' + statusSrc + '\n'
-  + 'return { wsSplitOf, wsSparkOf, wsSparkSvg, wsFirstTimeOf, wsActivityOf, wsActChip, wsSyncDrawerAct, wsLiveTextKeyOf, wsStateOf, wsNodeCard, wsUpdateCard, wsTaskBoard, wsStatusbar };',
+  + 'return { wsSplitOf, wsSparkOf, wsSparkSvg, wsFirstTimeOf, wsActivityOf, wsActChip, wsSyncDrawerAct, wsLiveTextKeyOf, wsStateOf, wsSidCopyBtn, wsNodeCard, wsUpdateCard, wsTaskBoard, wsStatusbar };',
 );
 const api = factory(document, wsText, wsFmtN, wsFmtD, wsSvg, wsPct, wsMarkdown, wsSkeleton,
-  wsOpenDrawer, wsLiveActivity, ACTIVITY_KINDS, wsToolShort, wsActDuration,
+  wsOpenDrawer, wsLiveActivity, ACTIVITY_KINDS, wsToolShort, wsActDuration, wsWriteClipboard, fakeWindow,
   wsFormatClock, wsCtxTip, wsRing, wsRoleOf, wsTaskTip, wsTpsTip);
 
 // ── 4) 断言 ─────────────────────────────────────────────────────────────────
@@ -338,6 +372,110 @@ check('连点保护：挂新定时器前必须先撤旧的',
 check('没有会话 ID 时按钮禁用（点了没反应比没有按钮更糟）', /sid\.disabled = true/.test(openFn));
 check('复位定时器登记在 state 上（关窗要能撤，否则回调改已卸载节点）',
   openFn.includes('sidReset,') && clientSource.includes('if (typeof state.sidReset === \'function\') state.sidReset()'));
+
+// ⓪-sidcopy 卡片上的「复制会话 ID」图标（2026-12-07 用户要求）
+// 三条必须钉住的纪律，每条都对应一个真实会发生的故障：
+//   ① 复制的是 node.id **原文** —— 复制到缩略串 = 给用户一份残缺 ID；
+//   ② 点击必须 hasStopPropagation —— 卡片 onclick 是开抽屉，不拦会「复制 + 顺手开抽屉」；
+//   ③ 建卡与就地刷新共用同一个构造函数 —— 两处各写一份会「刚建出来能点、刷一轮变死图标」。
+const sidNode = { id: 'session-89e330f4-8694-447b-8926-433853d22355', name: 'builder-a', role: 'teammate' };
+const scBtn = api.wsSidCopyBtn(sidNode);
+// tagName 按真 DOM 契约是**大写**的（'BUTTON'），替身已补这个契约。
+check('复制图标是 button（可聚焦、可回车触发）', scBtn.tagName === 'BUTTON', scBtn.tagName);
+check('复制图标的类名是 sidcopy', String(scBtn.className) === 'sidcopy', scBtn.className);
+// ⚠️ 判据不能用 innerHTML 字符串：替身的 setter 会**解析**标记建子节点，读回来是序列化后的样子。
+// 真 DOM 也不保证 innerHTML 逐字保留（属性顺序会被规范化）。所以按**结构**判：有一颗 svg 子节点。
+check('复制图标内联了 SVG 图标（不是文字占位）',
+  scBtn.children.length === 1 && String(scBtn.children[0].tag).toLowerCase() === 'svg',
+  JSON.stringify(scBtn.children.map((c) => c.tag)));
+check('悬停说明带队员名与完整 id',
+  String(scBtn.title).indexOf('builder-a') >= 0 && String(scBtn.title).indexOf(sidNode.id) >= 0, scBtn.title);
+check('aria-label 与 title 同源（读屏用户也拿得到）', scBtn.getAttribute('aria-label') === scBtn.title);
+// ② 点击 → 复制原文 + 必须有 stopPropagation
+let stopped = 0; let prevented = 0;
+clipCalls = []; clipOk = true;
+const evt = { stopPropagation: () => { stopped += 1; }, preventDefault: () => { prevented += 1; } };
+for (const fn of (scBtn.listeners.click || [])) fn(evt);
+check('点击时 stopPropagation（否则会顺带打开抽屉）', stopped >= 1, 'stopPropagation 调用次数=' + stopped);
+check('点击时 preventDefault', prevented >= 1);
+check('复制的是 node.id 原文（不是名字、不是缩略串）',
+  clipCalls.length === 1 && clipCalls[0] === sidNode.id, JSON.stringify(clipCalls));
+// 没有 id 的节点：禁用并如实说明（点了没反应比没有按钮更糟）
+const noIdBtn = api.wsSidCopyBtn({ id: '', name: 'x', role: 'teammate' });
+check('没有会话 id 时按钮禁用', noIdBtn.disabled === true);
+check('没有会话 id 时说明不是「复制」（不许点了没反应还说能复制）',
+  String(noIdBtn.title) === zh.wsSidCopy, noIdBtn.title);
+// ③ 建卡时真的把它挂进底栏，且在 .rg 之前（.rg 是贴着右边缘那一格，放它后面会溢出）
+const sidCard = api.wsNodeCard(stateFor(), node({ id: 'session-abcdef12' }));
+const sidCardAll = walk(sidCard);
+const sidBtnEl = sidCardAll.find((n) => cls(n) === 'sidcopy');
+check('建卡画了复制会话 ID 图标', sidBtnEl !== undefined);
+const ftEl = sidCardAll.find((n) => cls(n) === 'ft');
+if (ftEl !== undefined && sidBtnEl !== undefined) {
+  const order = ftEl.children.map((c) => cls(c));
+  const atBtn = order.indexOf('sidcopy');
+  const atRing = order.indexOf('rg');
+  check('复制图标排在 .rg 之前（.rg 贴右边缘，排它后面会溢出卡片）',
+    atBtn >= 0 && atRing > atBtn, JSON.stringify(order));
+}
+check('建卡时就写入了 data-sid（就地刷新据此判断要不要换新的）',
+  sidBtnEl !== undefined && sidBtnEl.getAttribute('data-sid') === 'session-abcdef12',
+  sidBtnEl?.getAttribute('data-sid'));
+// ④ 就地刷新不许整卡重建（否则正在显示的「已复制」对勾会被打断）
+const sidUp = api.wsNodeCard(stateFor(), node({ id: 'session-abcdef12' }));
+const sidBefore = walk(sidUp).find((n) => cls(n) === 'sidcopy');
+api.wsUpdateCard(stateFor(), sidUp, node({ id: 'session-abcdef12' }));
+const sidAfter = walk(sidUp).find((n) => cls(n) === 'sidcopy');
+check('id 没变时就地刷新**不重建**那颗图标（否则反馈对勾一闪就没）',
+  sidBefore !== undefined && sidAfter === sidBefore, '同一性丢了（被重建）');
+// id 变了才换新的
+api.wsUpdateCard(stateFor(), sidUp, node({ id: 'session-99999999' }));
+const sidChanged = walk(sidUp).find((n) => cls(n) === 'sidcopy');
+check('id 变了换一颗新图标（data-sid 跟着更新）',
+  sidChanged !== undefined && sidChanged !== sidBefore && sidChanged.getAttribute('data-sid') === 'session-99999999',
+  sidChanged?.getAttribute('data-sid'));
+// ④b 反馈三态：成功换成对勾、失败换成叉号、1.2s 后复位成复制图标
+// 为什么必须断言**形状**：只变色的话色觉障碍用户看不出成功还是失败（这条写在函数注释里，
+// 注释不算数，得有闸门）。
+const fbBtn = api.wsSidCopyBtn({ id: 'session-abcdef12', name: 'builder-a', role: 'teammate' });
+const svgPathOf = (b) => (b.children[0] === undefined ? '' : String(b.children[0].children[0]?.getAttribute('d') ?? ''));
+const copyPath = svgPathOf(fbBtn);
+clipCalls = []; clipOk = true; winTimers = []; winCleared = [];
+for (const fn of (fbBtn.listeners.click || [])) fn({ stopPropagation: () => {}, preventDefault: () => {} });
+flushClip();
+const okPath = svgPathOf(fbBtn);
+check('复制成功 → 图标换成对勾（形状变了，不只是颜色）', okPath !== copyPath && okPath.indexOf('13 5') >= 0, okPath);
+check('复制成功 → 加 .ok 类（转绿）', fbBtn.classList.contains('ok'), String(fbBtn.className));
+check('复制成功 → 悬停说明带队员名（说清复制了谁的）',
+  String(fbBtn.title).indexOf('builder-a') >= 0, fbBtn.title);
+// 1.2s 后复位
+runTimers();
+check('1.2s 后图标复位成复制图标', svgPathOf(fbBtn) === copyPath, svgPathOf(fbBtn));
+check('1.2s 后 .ok 类被摘掉', !fbBtn.classList.contains('ok'), String(fbBtn.className));
+// 失败分支
+const failBtn = api.wsSidCopyBtn({ id: 'session-abcdef12', name: 'builder-a', role: 'teammate' });
+clipCalls = []; clipOk = false; winTimers = [];
+for (const fn of (failBtn.listeners.click || [])) fn({ stopPropagation: () => {}, preventDefault: () => {} });
+flushClip();
+check('复制失败 → 图标换成叉号（不是对勾）', svgPathOf(failBtn) !== okPath && svgPathOf(failBtn) !== copyPath, svgPathOf(failBtn));
+check('复制失败 → 加 .fail 类（转红）', failBtn.classList.contains('fail'), String(failBtn.className));
+check('复制失败 → 悬停说明说「失败」而不是「已复制」',
+  String(failBtn.title) === zh.wsSidCopyFailed, failBtn.title);
+// 连点保护：挂新定时器前必须撤旧的（否则第一次的回调把第二次的对勾提前抹掉）
+const dblBtn = api.wsSidCopyBtn({ id: 'session-abcdef12', name: 'builder-a', role: 'teammate' });
+clipCalls = []; clipOk = true; winTimers = []; winCleared = [];
+for (const fn of (dblBtn.listeners.click || [])) fn({ stopPropagation: () => {}, preventDefault: () => {} });
+flushClip();
+for (const fn of (dblBtn.listeners.click || [])) fn({ stopPropagation: () => {}, preventDefault: () => {} });
+flushClip();
+check('连点两次会撤掉旧定时器（否则「已复制」一闪就没）', winCleared.length >= 1, 'clearTimeout 次数=' + winCleared.length);
+
+// ⑤ 从无到有：旧卡（刷新前没有这颗图标）补上
+const bareFt = createNode('div'); bareFt.className = 'ft';
+const bareCard = createNode('div'); bareCard.className = 'ws-node';
+bareCard.appendChild(bareFt);
+api.wsUpdateCard(stateFor(), bareCard, node({ id: 'session-abcdef12' }));
+check('旧卡（没有这颗图标）刷新后补上', walk(bareCard).some((n) => cls(n) === 'sidcopy'));
 
 // ⓪ wsStateOf：Lead 的状态必须按**证据**判，不许无条件画成 running（2026-12-07 用户截图）
 // 现场：Lead 已经干完活（TODO 0/0/0、最后一轮 turn/end=completed、activityOf 返回 undefined），
