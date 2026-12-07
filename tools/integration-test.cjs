@@ -367,6 +367,28 @@ async function main() {
         });
     },
     spawnTeammate() { throw new Error('integration-test: spawnTeammate 不在本测试范围内'); },
+    // ── 任务板（2026-12-07）───────────────────────────────────────────────────
+    // 为什么补在这里：此前 fakeDomain **没有 listTasks**，于是 teamGraph 的
+    // graph.tasks 在整份集成测试里恒为 [] —— 「任务真的下发到浏览器」这条路径
+    // 一次都没被走过，而共享任务板整栏画的正是这份数据。回包字段缺一个
+    // （description / ownerName / revision）任务板就画空，四道静态闸门全绿。
+    // 形状照官方 projectTaskView（dsh-agent-team/src/task-view.ts:46-56）。
+    listTasks() {
+      return [
+        {
+          id: 'task-graph-1', revision: 3, subject: '宿主半：状态升级',
+          description: '## 目标 / 改 lib/index.js。',
+          status: 'in_progress', ownerName: 'scout', ownerId: 'graph-member-1',
+          blockedBy: [], writeScopes: ['lib/index.js'], ready: false, writeScopeWarnings: [],
+        },
+        {
+          id: 'task-graph-2', revision: 1, subject: '文档：补 README',
+          description: '补一节说明。',
+          status: 'pending', blockedBy: ['task-graph-1'], writeScopes: [],
+          ready: false, writeScopeWarnings: [],
+        },
+      ];
+    },
   };
   root.plugin({
     name: 'fake-team-domain',
@@ -5231,6 +5253,28 @@ async function main() {
       return true;
     });
 
+    check('teamGraph：graph.tasks 真的带着任务书正文/归属/revision 下发（共享任务板画的就是它）', () => {
+      // 这条断言补的是一个**覆盖漏洞**：在它之前 fakeDomain 没有 listTasks，
+      // graph.tasks 恒为 [] —— 四道静态闸门全绿，而共享任务板整栏画的正是这份数据。
+      const tasks = Array.isArray(graphOnLead.graph.tasks) ? graphOnLead.graph.tasks : [];
+      if (tasks.length !== 2) return `graph.tasks 条数=${tasks.length}（期望 2）`;
+      const byId = new Map(tasks.map((t) => [t.id, t]));
+      const one = byId.get('task-graph-1');
+      const two = byId.get('task-graph-2');
+      if (one === undefined || two === undefined) return `缺任务：${[...byId.keys()].join(',')}`;
+      // 任务板展开层画的就是 description —— 少这一个字段，展开后是一片空白。
+      if (typeof one.description !== 'string' || one.description === '') return 'task-graph-1 没带 description（展开任务书会是空白）';
+      if (typeof one.ownerName !== 'string' || one.ownerName !== 'scout') return `ownerName=${one.ownerName}（归属列画不出来）`;
+      if (!Number.isInteger(one.revision) || one.revision !== 3) return `revision=${one.revision}（卡片上的 rev 不可信）`;
+      if (!Array.isArray(one.writeScopes) || one.writeScopes[0] !== 'lib/index.js') return `writeScopes=${JSON.stringify(one.writeScopes)}`;
+      // 依赖注记画的就是 blockedBy。
+      if (!Array.isArray(two.blockedBy) || two.blockedBy[0] !== 'task-graph-1') return `blockedBy=${JSON.stringify(two.blockedBy)}`;
+      // 未认领的任务不许凭空造一个 ownerName（画成 @某人 就是撒谎）。
+      if (two.ownerName !== undefined) return `未认领的任务带了 ownerName=${two.ownerName}`;
+      // notes 必须在**顶层**（不是塞进 graph）：任务板的「读不到」分支读 state.notes。
+      if (!Array.isArray(graphOnLead.notes)) return 'notes 不在回包顶层（任务板区分不了「读不到」与「没有任务」）';
+      return true;
+    });
     const leadFromMember = await restarted.leadForSession(root, 'graph-member-1');
     check('leadForSession：从有活体的队员会话回溯到 Lead（成员面板在队员会话里也显示，入口必须能打开）', () => {
       if (leadFromMember.ok !== true) return JSON.stringify(leadFromMember);
