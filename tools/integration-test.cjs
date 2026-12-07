@@ -640,7 +640,7 @@ async function main() {
   // ── 2.5) skill：队员能调，且「工具可见性 ↔ 技能目录」绑定（2026-10-07 新增）──────
   //
   // 为什么要有这一组：`skill` 是 preset 行带来的工具（presets/dispatch-mode.patch.yml:142-146），
-  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1145），所以队员天然保留它 ——
+  // 本插件的 TEAMMATE_TOOL_DENY 里**没有**它（lib/roster.js:1334），所以队员天然保留它 ——
   // 于是「队员能不能用 skill」这件事**没有任何闸门**。谁哪天把 skill 加进 deny 名单，队员会
   // 同时失去工具**和**技能目录，而插件照常加载、/team 照常可用、配置页照常渲染：与 2026-10-07
   // 修掉的「/team 静默拒收附件」是同一类失效模式（坏了不报，只是能力没了）。
@@ -950,7 +950,7 @@ async function main() {
   // 复现 2026-09-28 用户截到的「宿主诊断（配置文件可能有问题）」假警报：
   //   ① 信息性记录（DSH 主目录 / 配置文件）与真故障共用一条通道，页面在**一切正常**时
   //      也渲染成红色告警；
-  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:713）与
+  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:745）与
   //      `writeStatusFile()`（同文件 :749 调用 → :796 定义，内部 :816 `getConfigPath`）都是 fire-and-forget，
   //      而旧实现把「已算过」的检查放在 `await settings.prepareDocument()` **之前**、
   //      赋值放在 await **之后**，于是第二个调用者从同一个窗口挤进来又算了一遍。
@@ -4080,6 +4080,244 @@ async function main() {
     if ((done.diagnostics || []).length !== 0) return '正常收尾后标志没被清掉：' + JSON.stringify(done.diagnostics);
     return true;
   });
+  // ── 错误码必须进账本（2026-12-07 第八轮）────────────────────────────────────
+  // 可重试判定优先看 `reason.error.code`（真机 session-89e330f4 的 TOOL_ARGS_INVALID）。
+  // 如果写入点把 code 丢掉，判定就只能靠正文关键词猜——真死法一旦也带上类似措辞就会误判。
+  {
+    // 两条诊断分处两行，都要取：
+    //   * 队员行（scout）：annotateFailedMembers 的「它死了」+ 可重试时的 wake 行动指引；
+    //   * Lead 行：retriableStallNote 的汇总「可以救活 X」。
+    // ⚠️ 必须用**真实 runtime** 的工具面：listTool 出自 reportRuntime（替身），
+    // 把 code 写进真账本、再从替身读，两边根本不是同一份账（第一版就这么错的）。
+    const realListTool = toolsModule
+      .teamToolDefinitions({ runtime, agentTeams: reportTeams })
+      .find((definition) => definition.name === 'list_agents');
+    const codeRowsAt = async () => {
+      const rows = await realListTool.execute({}, { agent: leadAgent, signal: new AbortController().signal });
+      const scout = rows.find((row) => row.target === 'scout');
+      const leadRow = rows.find((row) => row.role === 'lead');
+      return {
+        scout: (scout?.diagnostics || []).join(' | '),
+        lead: (leadRow?.diagnostics || []).join(' | '),
+      };
+    };
+    runtime.noteTurnEndReason('scout-agent', 'error', '模型生成的工具参数不是合法 JSON（report_result，5205 字符）', 'TOOL_ARGS_INVALID');
+    const retriableText = await codeRowsAt();
+    // 同样的正文，但码是真死法：必须**不许**被判成可救（证明用的是 code 而不是正文）。
+    runtime.noteTurnEndReason('scout-agent', 'error', '模型生成的工具参数不是合法 JSON（report_result，5205 字符）', 'TOOL_EXECUTOR_UNAVAILABLE');
+    const deadText = await codeRowsAt();
+    runtime.noteTurnEndReason('scout-agent', 'completed');
+    check('turn/end 的错误码必须进账本，且判定以 code 为准（第八轮 session-89e330f4）', () => {
+      if (!retriableText.scout.includes('wake_teammate')) {
+        return '带 TOOL_ARGS_INVALID 的失败行必须建议唤醒：' + JSON.stringify(retriableText);
+      }
+      if (!retriableText.lead.includes('可以救活')) {
+        return 'Lead 行必须给出「可以救活 X」的汇总：' + JSON.stringify(retriableText);
+      }
+      if (deadText.scout.includes('wake_teammate')) {
+        return '同一段正文换成真死法码后仍在建议唤醒 —— 说明判定用的是正文而不是 code：' + JSON.stringify(deadText);
+      }
+      if (deadText.lead.includes('可以救活')) {
+        return '真死法不许出现在 Lead 行的「可以救活」里：' + JSON.stringify(deadText);
+      }
+      return true;
+    });
+  }
+
+  // ── 监听器接线：session/event → noteTurnEndReason 必须把 code 传下去 ─────────────
+  // 上一条断言直接调 noteTurnEndReason（写入点），它钉不住**调用方**有没有传 code。
+  // 变异实测：把监听器里的 `event?.data?.reason?.error?.code` 改成 undefined，
+  // 上一条仍然全绿（M8 存活）—— 因为账本是真、code 也是真，只是没人往里送。
+  // 所以这条闸门盯 tools.js/runtime.js 里那条**赋值语句本身**。
+  check('session/event 监听器必须把 reason.error.code 传给账本（第八轮，M8 变异实证）', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // 取 turn/end 那一支：必须先跳过**函数定义**（export function noteTurnEndReason(…)），
+    // 否则 indexOf 命中的是定义本身，窗口里永远看不到调用方传的实参（第一版就这么错的）。
+    const defAt = src.indexOf('export function noteTurnEndReason(');
+    if (defAt < 0) return '找不到 noteTurnEndReason 的定义';
+    const at = src.indexOf('noteTurnEndReason(', defAt + 40);
+    if (at < 0) return '找不到 noteTurnEndReason 的调用点（监听器接线没了？）';
+    const window = src.slice(at, at + 400);
+    if (!/reason\?\.error\?\.code/.test(window)) {
+      return '监听器没把 reason.error.code 传下去 —— 可重试判定只能靠正文猜：' + window.slice(0, 220);
+    }
+    return true;
+  });
+
+  // ── 自动唤醒必须真的投递（2026-12-07 第九轮，用户需求逐字）─────────────────────
+  // 「我希望这个地方可以设置一下优先让lead唤醒模型！因为这个报错并不是说这个队员没用了」
+  // 光让 Lead「看见」不够：真机重放里它仍写下「我要接管它」（主会话 seq=868）。
+  // 这条闸门走**真实监听器**（session/event），断言插件确实代 Lead 把续写消息投了出去。
+  // ── 自动唤醒的**行为**闸门（真正投递，不是查源码）─────────────────────────────
+  // 上一版只断言「源码里有 autoWakeRetriable 这个词」——那是空转：把函数改成空实现它依然绿。
+  // 这里用真实 runtime 的测试缝 + 一个会记账的 sendMessage 替身，直接验证投递行为。
+  // ⚠️ check() 是**同步**的（见其实现），async 回调会返回 Promise 而被判成
+  // "[object Promise]" 的失败。所以先 await 出**结果**，再在 check 里做同步断言。
+  const awCases = await (async () => {
+    const { autoWakeRetriableForTest, seedInstalledNameForTest } = runtime.runtimeApi;
+    if (typeof autoWakeRetriableForTest !== 'function') return { err: '缺少 autoWakeRetriableForTest 测试缝' };
+    // ⚠️ 自动唤醒靠安装账本拿队员名（生产路径里由 installMember 写）。
+    // 不造这个前提，函数只会老老实实返回 skipped —— 第一版闸门就是这么全 skipped 的。
+    seedInstalledNameForTest('aw-member', 'builder-client');
+    seedInstalledNameForTest('aw-member2', 'builder-client');
+    const sent = [];
+    const memberAgent = { id: 'aw-member', session: { id: 'aw-member' } };
+    const leadAgentForWake = { id: 'aw-lead', session: { id: 'aw-lead' } };
+    const subagentsStub = {
+      rootOf: (a) => (a && a.id === 'aw-member' ? leadAgentForWake : a),
+      namesOf: () => new Map([['aw-member', 'builder-client']]),
+      listDescendants: async () => [{ kind: 'child', id: 'aw-member', name: 'builder-client', activity: 'inactive' }],
+      resolveName: async () => 'aw-member',
+      sendMessage: async (caller, targetId, content) => { sent.push({ caller: caller?.id, targetId, content }); return 'msg-aw-1'; },
+      interrupt: () => {},
+      startActivation: async () => ({ childId: 'aw-member' }),
+    };
+    const teamsStub = { isEnabled: () => true };
+    const ctx = {
+      get: (n) => (n === 'subagents' ? subagentsStub : n === 'agentTeams' ? teamsStub : undefined),
+      on: () => () => {},
+      agents: { list: () => [leadAgentForWake, memberAgent] },
+    };
+    const retriable = { kind: 'error', code: 'TOOL_ARGS_INVALID', message: '工具参数不是合法 JSON' };
+    const result = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member', retriable);
+    const body = sent[0]?.content?.[0]?.text ?? '';
+    const sentAfterRetriable = sent.length;
+    // 真死法：一条都不许投。
+    sent.length = 0;
+    const deadResult = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member',
+      { kind: 'error', code: 'TOOL_EXECUTOR_UNAVAILABLE', message: '执行器不可用' });
+    const sentForDead = sent.length;
+    // 正常收尾也不许投。
+    sent.length = 0;
+    const okResult = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member', { kind: 'completed' });
+    // 关团之后不许偷偷把队员拉起来（这是一条硬边界：用户关了团队，插件不该自作主张开 turn）。
+    // 变异实测：把 isEnabled 那道闸删掉，上面所有断言仍是绿的（N4 存活）——
+    // 所以必须单独造一个"团队已关"的 ctx 来验。
+    const sentForDisabledTeam = (() => { sent.length = 0; return sent; })();
+    const disabledCtx = {
+      get: (n) => (n === 'subagents' ? subagentsStub : n === 'agentTeams' ? { isEnabled: () => false } : undefined),
+      on: () => () => {},
+      agents: { list: () => [leadAgentForWake, memberAgent] },
+    };
+    const disabledResult = await autoWakeRetriableForTest(disabledCtx, leadAgentForWake, 'aw-member', retriable);
+    return {
+      result, body, sentAfterRetriable, deadResult, sentForDead, okResult,
+      disabledResult, sentForDisabledTeam: sentForDisabledTeam.length,
+    };
+  })();
+  check('autoWake 行为：可重试失败 → 真的投出续写消息；真死法 → 一条都不投', () => {
+    const c = awCases;
+    if (c.err !== undefined) return c.err;
+    if (c.result !== 'sent') return '可重试失败必须真的投递，实际：' + c.result;
+    if (c.sentAfterRetriable !== 1) return '应该投递 1 条，实际 ' + c.sentAfterRetriable;
+    if (!c.body.includes('report_result')) return '投递的正文必须是 wake_teammate 那句续写措辞：' + c.body.slice(0, 140);
+    if (!c.body.includes('不要重头再来')) return '续写措辞丢失了「不要重头再来」：' + c.body.slice(0, 180);
+    if (c.deadResult !== 'skipped') return '真死法必须被跳过，实际：' + c.deadResult;
+    if (c.sentForDead !== 0) return '真死法竟然投了 ' + c.sentForDead + ' 条消息';
+    if (c.okResult !== 'skipped') return 'completed 不该被自动唤醒，实际：' + c.okResult;
+    // 关团之后一条都不许投：用户关了团队，插件不该自作主张开一轮（N4 变异实证）。
+    if (c.disabledResult !== 'skipped') return '团队已关时必须跳过自动唤醒，实际：' + c.disabledResult;
+    if (c.sentForDisabledTeam !== 0) return '团队已关竟然投了 ' + c.sentForDisabledTeam + ' 条消息';
+    return true;
+  });
+
+  // 次数上限：先 await 出三次的结果。
+  const awCap = await (async () => {
+    const { autoWakeRetriableForTest } = runtime.runtimeApi;
+    if (typeof autoWakeRetriableForTest !== 'function') return { err: '缺少测试缝' };
+    const sent = [];
+    const leadAgentForWake = { id: 'aw-lead2', session: { id: 'aw-lead2' } };
+    const subagentsStub = {
+      rootOf: (a) => (a && a.id === 'aw-member2' ? leadAgentForWake : a),
+      namesOf: () => new Map([['aw-member2', 'builder-client']]),
+      listDescendants: async () => [],
+      resolveName: async () => 'aw-member2',
+      sendMessage: async () => { sent.push(1); return 'm'; },
+      interrupt: () => {}, startActivation: async () => ({ childId: 'aw-member2' }),
+    };
+    const ctx = {
+      get: (n) => (n === 'subagents' ? subagentsStub : n === 'agentTeams' ? { isEnabled: () => true } : undefined),
+      on: () => () => {},
+      agents: { list: () => [leadAgentForWake, { id: 'aw-member2' }] },
+    };
+    const rec = { kind: 'error', code: 'TOOL_ARGS_INVALID' };
+    const r1 = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member2', rec);
+    const r2 = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member2', rec);
+    const r3 = await autoWakeRetriableForTest(ctx, leadAgentForWake, 'aw-member2', rec);
+    return { r1, r2, r3, sentCount: sent.length };
+  })();
+  check('autoWake 行为：次数上限必须真的挡住（防无限烧钱循环）', () => {
+    const c = awCap;
+    if (c.err !== undefined) return c.err;
+    if (c.r1 !== 'sent' || c.r2 !== 'sent') return '前两次必须投递：' + JSON.stringify([c.r1, c.r2]);
+    if (c.r3 !== 'skipped') return '达到上限后必须停手（否则复现错误 = 无限烧钱）：' + c.r3;
+    if (c.sentCount !== roster.AUTO_WAKE_MAX) return '实际投递次数必须等于 AUTO_WAKE_MAX=' + roster.AUTO_WAKE_MAX + '，实际 ' + c.sentCount;
+    return true;
+  });
+
+  check('autoWake=always：可重试失败后插件必须代 Lead 自动投递续写消息', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① 接线必须在 turn/end 分支里，且读的是**刚写入**的账本。
+    const at = src.indexOf("event.type === 'turn/end'");
+    if (at < 0) return '找不到 turn/end 分支';
+    const window = src.slice(at, at + 1400);
+    if (!window.includes('autoWakeRetriable')) return 'turn/end 分支没有接自动唤醒：' + window.slice(0, 200);
+    if (!window.includes("autoWakeMode(state.config)")) return '自动唤醒没有读配置档位（autoWake）';
+    // ② 只对可重试的错误触发（真死法唤醒只会再死一次）。
+    if (!src.includes('if (!isRetriableTurnEnd(record)) return')) {
+      return '自动唤醒没有用 isRetriableTurnEnd 过滤 —— 真死法也会被唤醒';
+    }
+    // ③ 次数闸门必须存在（否则复现错误 = 无限烧钱循环）。
+    if (!src.includes('count >= AUTO_WAKE_MAX')) return '自动唤醒没有次数上限 —— 会无限重试烧钱';
+    // ④ 投递必须走 wakeInstruction（与 wake_teammate 同一句措辞，不让队员重头再来）。
+    if (!src.includes('wakeInstruction(name')) return '自动唤醒没有复用 wake_teammate 的续写措辞';
+    return true;
+  });
+
+  // ── offer / off 必须真的关掉自动投递（否则「设置」是假的）────────────────────
+  console.log('  （autoWake=offer/off 的关闭行为由下一条闸门覆盖：监听器只在 always 时投递）');
+  check('autoWake 档位：只有 always 会让监听器投递（offer/off 必须真的不投）', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const at = src.indexOf("event.type === 'turn/end'");
+    if (at < 0) return '找不到 turn/end 分支';
+    const window = src.slice(at, at + 1400);
+    // 必须是「等于 always」才投递，而不是「不等于 off」之类的宽松判定 ——
+    // 后者会让新增档位（未来若有）默认变成「自动投递」，那是静默的行为变更。
+    if (!/if \(autoWakeMode\(state\.config\) === 'always'\)/.test(window)) {
+      return '监听器必须只在 autoWakeMode === always 时投递：' + window.slice(0, 260);
+    }
+    return true;
+  });
+
+  check('autoWake 档位：always 才自动投递，offer/off 只给提示或完全沉默', () => {
+    const { autoWakeMode, AUTO_WAKE_DEFAULT, AUTO_WAKE_MAX } = roster;
+    if (AUTO_WAKE_DEFAULT !== 'always') return '默认档必须是 always（用户要「优先唤醒」）：' + AUTO_WAKE_DEFAULT;
+    if (autoWakeMode({ autoWake: 'always' }) !== 'always') return 'always 没被识别';
+    if (autoWakeMode({ autoWake: 'offer' }) !== 'offer') return 'offer 没被识别';
+    if (autoWakeMode({ autoWake: 'off' }) !== 'off') return 'off 没被识别';
+    // 坏值一律按默认档（不猜、不返回奇怪字符串）。
+    for (const bad of ['ALWAYS', 'yes', 1, true, [], {}, null, undefined]) {
+      if (autoWakeMode({ autoWake: bad }) !== AUTO_WAKE_DEFAULT) {
+        return '坏值 ' + JSON.stringify(bad) + ' 应回到默认档';
+      }
+    }
+    if (autoWakeMode(undefined) !== AUTO_WAKE_DEFAULT) return '没有配置时必须用默认档';
+    if (!Number.isInteger(AUTO_WAKE_MAX) || AUTO_WAKE_MAX < 1) return 'AUTO_WAKE_MAX 必须是正整数：' + AUTO_WAKE_MAX;
+    return true;
+  });
+
+  check('sanitizeConfig：autoWake 坏值不静默丢掉，而是记诊断并回到默认', () => {
+    const logs = [];
+    const bad = roster.sanitizeConfig({ autoWake: 'alwayss' }, (m) => logs.push(m));
+    if (bad.autoWake !== 'always') return '坏值应回到默认 always：' + bad.autoWake;
+    if (!logs.some((m) => m.includes('autoWake'))) return '坏值必须留诊断（用户要能看见自己配错了）：' + JSON.stringify(logs);
+    const good = roster.sanitizeConfig({ autoWake: 'off' });
+    if (good.autoWake !== 'off') return '合法值必须被保留：' + good.autoWake;
+    const absent = roster.sanitizeConfig({});
+    if (absent.autoWake !== 'always') return '未配置时必须落默认值（配置文件里看得见）：' + absent.autoWake;
+    return true;
+  });
+
   // 真链路：noteAppliedRoute 就是 installRouteOverride 里覆盖合进请求对象后调的那个写入点
   // （lib/runtime.js），测试与生产共用同一函数；list_agents 必须据此把队员行的 model 换掉。
   // 现场（2026-10-16 session-00001005）：官方给的是继承自 Lead 的 options.model，Lead 问「scout-qa

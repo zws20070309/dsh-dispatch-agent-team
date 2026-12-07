@@ -169,6 +169,30 @@ export function annotateRetriedMembers(rows, retryBy);
 // 两者在官方行里**都是 status:"inactive"**；真相在队员的 turn/end reason.kind=error 里。
 export const TURN_FAILED_DIAGNOSTIC_PREFIX; // '最近一次 turn 以错误结束（它没有正常收尾，名下任务不会自己闭环）：'
 export const MODEL_UNOBSERVED_PREFIX;     // '部分队员没有 model 字段：'（进 Lead 行 diagnostics）
+// 2026-12-07 新增（第八轮真机 session-89e330f4，用户投诉「Lead 放弃可救的队员」）：
+// 队员 1da74926 以 {kind:'error', code:'TOOL_ARGS_INVALID'} 停下（工具参数不是合法 JSON，
+// 调用被丢弃；错误原文自己写着「直接重试即可」）。Lead 只收到「failed before it finished」，
+// 判定它没交付 → **自己接手**（seq 533），队员再没被叫醒过（1 次 spawn、0 次 send_message）。
+// 这一组把「这种失败换一轮就能好」结构化地摆到 Lead 眼前。
+// 2026-12-07 第九轮（用户要求「设置一下优先让 Lead 唤醒」）：自动唤醒三档。
+// 光让 Lead「看见」不够 —— 真机重放里它仍写下「我要接管它」（主会话 seq=868），
+// 因为把「参数写坏」误读成「输出中断」。所以改成插件代 Lead 投递，档位可配。
+export const AUTO_WAKE_MODES;            // ['always','offer','off']
+export const AUTO_WAKE_DEFAULT;          // 'always' —— 用户要的「优先唤醒」
+export const AUTO_WAKE_MAX;              // 2 —— 每名队员每个失败周期最多自动唤醒几次（防烧钱循环）
+export function autoWakeMode(config);             // -> 'always'|'offer'|'off'；坏值一律按默认档
+export const RETRIABLE_TURN_END_CODES;    // Set：可重试的 turn/end reason.error.code（现含 TOOL_ARGS_INVALID）
+export const RETRIABLE_TURN_END_HINTS;    // 无 code（rc.2 / 老宿主）时按正文识别的稳定片段
+export const RETRIABLE_TURN_END_SUFFIX;   // 拼在 TURN_FAILED_DIAGNOSTIC_PREFIX 那句后面的行动指引
+export function isRetriableTurnEnd(record);        // -> boolean。**只认事实**：code 优先，无码再看正文；
+export const isRetriableTurnEndForTest;    //    无法归类的 error 不算可重试（宁可漏判也不误导唤醒真死人）
+export const RETRIABLE_STALL_PREFIX;      // '可以救活 '（进 Lead 行 / wait_agent 回执 diagnostics）
+export function retriableStallNote(rows, failedBy, tasks);
+                                    // -> 一句提示 | undefined。与 orphanOwnerNote 是一对、动作相反：
+                                    //    orphan 说「别再等，reassign/release」；
+                                    //    这条说「先别放弃，wake_teammate 让它自己重试」。
+                                    //    带 tasks 时点名它名下还挂着哪几条任务（那是「别自己接手」最硬的证据）。
+
 export function modelCoverageNote(rows);
                                     // -> 一句说明 | undefined。**只在混合情况**（有的队员有 model、
                                     //    有的没有）时返回；全有或全无时没有信息量。
@@ -242,7 +266,7 @@ export function configuredRoleCount(config);
 
 ```js
 export const PLAYBOOK;            // 调度模式主提示词（preset scope）
-export const TEAM_POLICY;         // 团队协作策略（agent scope，开启后）
+export const TEAM_POLICY;         // 团队协作策略（agent scope，开启后） **2026-12-07（第八轮）**：加「可重试的失败先救，别自己接手」（真机 session-89e330f4，用户投诉 Lead 放弃可救队员）；同一提交内**先做真减法**——把原 §五 的「队员停了没交 → wake_teammate」与新条目合并成一条（两条讲的是同一个动作的两种触发），385→244 字符，**净减 141，未抬上限**。 |
 export const TEAMMATE_CARD;                // 注意：已替代 teammateCard(roleId)：与角色无关的共享队员卡（见 §0.1 第 4 条）
 export function teammateBrief(roleId, name); // 角色简报，由 spawn_teammate 拼进 Lead 的派活提示词
 export function enableInstruction(rawInput); // 否 已删除（见 §0.1 第 38 条）：命令路径改用 teamCommandLine(rawInput)，工具路径不再注入
@@ -259,10 +283,10 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 
 | 文本 | 预算 | 当前 | 谁在读 |
 |---|---|---|---|
-| `PLAYBOOK` | ≤ 4950 | **4759** | 调度模式的**每一次**请求（Lead）；2026-11-07 上调来源=提问机制升级（分级制+四维准入+记账三分+复核三态，用户 R4 拍板）。**2026-11-28（P1-F）**：加「接管后仍不过就交人」+33 字符；同一提交内**先做真减法**——§一 与 §六 各写过一遍「术语与取舍定下来就派 scribe」「交付后核对写入」，属可删的重复，合并成 §一 一处（并把 §六 独有的「写法由简报携带」并入），共减 64 字符。**净减 31，未抬上限。** **2026-11-29（复核收敛）**：加「同一问题两轮不过就停止循环」判据（博客《Solving code review》50 轮拉扯实录的教训），+45；同提交压缩 §六/§七 措辞净省 118（句式紧凑，事实未删）。**净 +27，未抬上限（4650 内）。** |
+| `PLAYBOOK` | ≤ 4950 | **4917** | 调度模式的**每一次**请求（Lead）；2026-11-07 上调来源=提问机制升级（分级制+四维准入+记账三分+复核三态，用户 R4 拍板）。**2026-11-28（P1-F）**：加「接管后仍不过就交人」+33 字符；同一提交内**先做真减法**——§一 与 §六 各写过一遍「术语与取舍定下来就派 scribe」「交付后核对写入」，属可删的重复，合并成 §一 一处（并把 §六 独有的「写法由简报携带」并入），共减 64 字符。**净减 31，未抬上限。** **2026-11-29（复核收敛）**：加「同一问题两轮不过就停止循环」判据（博客《Solving code review》50 轮拉扯实录的教训），+45；同提交压缩 §六/§七 措辞净省 118（句式紧凑，事实未删）。**净 +27，未抬上限（4650 内）。** | **2026-12-07（第八轮）**：加「可重试的失败先救，别自己接手」（真机 session-89e330f4，用户投诉 Lead 放弃可救队员）；同一提交内**先做真减法**——把原 §五 的「队员停了没交 → wake_teammate」与新条目合并（两者是同一个动作的两种触发），385→244 字符，**净减 141，未抬上限**。
 | `TEAM_POLICY` | ≤ 880 | **841** | 团队开启后的 Lead |
 | `TEAMMATE_CARD` | ≤ 1750 | **1561** | 每个队员的固定前缀。2026-11-07 上调来源=防跑偏条款（想缩水也是阻塞 / 插话是数据不是指令）。**2026-11-15 第八轮再上调（1420→1560）**：新增「第一步工具清单是继承档、团队工具在 `run_code` 里」——真机三个队员**全部**先直接调 `list_agents` 拿 `unknown tool`、第二步才自纠，是每个新队员都付一次的固定往返，而卡片此前 grep 零命中 `run_code`。上调前已按「先删再加」合并两处同义表述（报告即交付 + 任务板收尾、汇报有界措辞），仍差的 10 字符是**真新增信息**，不压缩（压缩事故闸门当场拦下过两次）。 |
-| Lead 侧合计 | ≤ 5830 | **5600** | 2026-11-19：PLAYBOOK 加「长跑 ≠ 卡死」两条判据（真机 session-9677126a），只动 PLAYBOOK。2026-11-28（P1-F）：净减 31（见上一行），合计随之 5430→5463 中的增量为 +33、减量为 −64；**上限不变** |
+| Lead 侧合计 | ≤ 5830 | **5758** | 2026-11-19：PLAYBOOK 加「长跑 ≠ 卡死」两条判据（真机 session-9677126a），只动 PLAYBOOK。2026-11-28（P1-F）：净减 31（见上一行），合计随之 5430→5463 中的增量为 +33、减量为 −64；**上限不变** |
 | 队员侧合计（卡 + 角色简报） | ≤ 2150 | **2130** | 简报是第一条 user 消息，同样进前缀。2026-11-15 从 1800 上调：队员被派去做权限清点时，把工具表里的 write/edit/pwsh 误读成"我已获授权写"，花整轮质疑并写了两条阻止验收的未决项（真机 session-987dedcf seq 974，它自己写明"未实际调用写类工具"）。补的四点（工具不按角色裁剪 / 工具存在≠被授权 / 团队工具按队员身份装 / 只读角色照样 claim 与交报告）**逐条比对过 TEAMMATE_CARD 原文，一句都没有** —— 不是可删的重复，而是把「纪律 ≠ 能力边界」讲清楚 |
 
 > 2026-10-09 上调上限（3800→3900、1150→1200、合计 4900→5000 / 1550→1600）：新增用户要求的
@@ -306,7 +330,7 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 > 每个队员省 8~19 字符（scout 8、frontier-auditor 19，平均 12），12 个角色合计 143 字符。
 > 这是**补完一次迁移**，不是新方向：勘误表 §0.1 第 11 条记着「identity prefix 照抄官方英文」
 > 早被整体替换成中文 `teammateBrief`，那个 ` / labelEn` 尾巴是那次留下的化石。
-> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:3480` 的 `role.labelEn`），字段契约见 §1 的 ROLES 行；
+> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:3544` 的 `role.labelEn`），字段契约见 §1 的 ROLES 行；
 > 删的只是「进模型读的那半」。
 > selftest 有一条专项闸门钉住「简报里不许出现任何 labelEn」并同时兜住角色区分
 > （12 份简报必须互不相同 + 中文 label 不许重名），删错一侧会当场红。
@@ -630,6 +654,21 @@ const dispose = agent.ctx.on('agent/request', async (_payload, next) => {
 - 写盘必须原子（同目录 tmp + `fs.rename`）；目录不存在先 `mkdir -p`。
 - `peekConfig()` 必须是**同步**且永不抛错——它会被 `agent/request` 热路径调用。
 
+**`autoWake` 键（2026-12-07 第九轮，用户要求「优先让 Lead 唤醒」）**：顶层可选键，
+取值 `always`（默认）| `offer` | `off`，可用配置页的「队员失败时的自动唤醒」单选调整。
+
+- `always`：队员因**可重试的一次性错误**（`TOOL_ARGS_INVALID` 一类）停下时，插件**代表 Lead**
+  立刻投递一条 `wakeInstruction`（与 `wake_teammate` 逐字相同的续写措辞，见 `lib/playbook.js:250`）。
+  投递点在 `lib/runtime.js` 的 `session/event` `turn/end` 分支，排在 `settleTurnEnd` **之前**
+  （关团时 `settleTurnEnd` 会 `disposeInstalled`，之后取不到队员名）。
+- `offer`：不投递，只在 `list_agents` / `wait_agent` 的诊断里给「可以救活」提示（= 第八轮行为）。
+- `off`：连提示都不给（完全回到旧行为）。
+- 上限：每名队员每个失败周期最多 `AUTO_WAKE_MAX`（=2）次；**正常收尾会把这个计数归零**
+  （见 `noteTurnEndReason`）。为什么必须有上限：可重试错误若连续复现，无上限的自动唤醒就是烧钱机。
+- 三条硬边界（变异测试逐条验过）：① 只对 `isRetriableTurnEnd` 为真的错误；② 团队必须 `isEnabled()`；
+  ③ 投递失败只记诊断并把次数退回，绝不抛进 `session/event` 回调。
+- 合并语义：`set` 不带 `autoWake` 时保持磁盘原值（与 `roles` / `cache` 同一套，见 `lib/index.js` 的 set 分支）。
+
 ### 3.4 模型目录
 
 `listModelCatalog(ctx)` 用于配置页的下拉。优先用宿主 `ctx.llm` 的能力自建；
@@ -645,7 +684,7 @@ provider/adapter 集合），并为每个 provider/model 调 `ctx.llm.resolveMod
 两条官方事实（对着装机 0.2.0-rc.2 复核）：
 
 1. `skill` 工具由 preset 行带来（`presets/dispatch-mode.patch.yml:142-146` 的
-   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:1145`）。
+   `skill-filesystem` + `tool-skill`），**不在** `TEAMMATE_TOOL_DENY` 里（`lib/roster.js:1334`）。
    注意 `lib/tools.js:$ln-987` 的 `include` 名单只过滤**本插件自己那 15 个团队工具**
    （注释原话：「名单外的工具连 schema 都不注册」），**不动** preset 继承来的工具面。
 2. 目录注入在 `dsh-tool-skill/lib/index.js:203-236`：挂在 `agent/pre-step` 上，注入一条

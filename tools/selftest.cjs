@@ -413,8 +413,9 @@ function functionBodyOf(source, needle) {
   });
 
   await check('defaultConfig / sanitizeConfig：坏输入永不抛错并给出诊断', () => {
-    // 空配置的**完整形状**（cache.keepalive.routes 是 2026-09-30 加上的保活覆盖表）。
-    const EMPTY_CONFIG = { version: 1, roles: {}, cache: { keepalive: { routes: {} } } };
+    // 空配置的**完整形状**（cache.keepalive.routes 是 2026-09-30 加上的保活覆盖表；
+    // autoWake 是 2026-12-07 第九轮加上的自动唤醒档，默认 'always' = 用户要的「优先唤醒」）。
+    const EMPTY_CONFIG = { version: 1, roles: {}, cache: { keepalive: { routes: {} } }, autoWake: 'always' };
     assert.deepEqual(roster.defaultConfig(), EMPTY_CONFIG);
     const logs = [];
     const log = (message) => logs.push(message);
@@ -439,15 +440,16 @@ function functionBodyOf(source, needle) {
       version: 1,
       roles: { scout: { provider: 'p', model: 'm' } },
       cache: { keepalive: { routes: {} } },
+      autoWake: 'always',
     });
     // 非法 effort 形状被丢掉，但模型配置保留
     assert.deepEqual(
       roster.sanitizeConfig({ roles: { scout: { provider: 'p', model: 'm', reasoningEffort: 'HIGH!' } } }, log),
-      { version: 1, roles: { scout: { provider: 'p', model: 'm' } }, cache: { keepalive: { routes: {} } } },
+      { version: 1, roles: { scout: { provider: 'p', model: 'm' } }, cache: { keepalive: { routes: {} } }, autoWake: 'always' },
     );
     assert.deepEqual(
       roster.sanitizeConfig({ roles: { scout: { provider: 'p', model: 'm', reasoningEffort: 'xhigh' } } }, log),
-      { version: 1, roles: { scout: { provider: 'p', model: 'm', reasoningEffort: 'xhigh' } }, cache: { keepalive: { routes: {} } } },
+      { version: 1, roles: { scout: { provider: 'p', model: 'm', reasoningEffort: 'xhigh' } }, cache: { keepalive: { routes: {} } }, autoWake: 'always' },
     );
     // 版本不符只提示，不丢数据
     const migrated = roster.sanitizeConfig({ version: 99, roles: { builder: { provider: 'p', model: 'm' } } }, log);
@@ -673,7 +675,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3480）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3544）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -1143,10 +1145,265 @@ function functionBodyOf(source, needle) {
       'wait_agent 的 withNote 必须按前缀去重僵尸提示（否则同一条会无限重复进上下文）');
     // ⚠️ 关键：僵尸提示**不受 lastBoardNote 去重限制**。
     // 闭环提示是「你还欠收尾」，说一次够了；僵尸提示是「你正在空等」，必须持续可见。
-    assert.ok(/if \(noteChanged\) current = /.test(body),
-      'withNote 里闭环提示仍要按 noteChanged 去重（2026-11-10 真机：wait_agent 被调 41 次，提示重复推送 51 次）');
-    assert.ok(!/if \(!noteChanged[^)]*\) return value/.test(body),
-      'withNote 不许在 noteChanged 为假时整体短路 —— 那会把僵尸提示一起吞掉（它必须不受去重限制）');
+    // ⚠️ 2026-12-07 第八轮：诊断的计算时机从「等之前」改成「等到之后重算」，
+    // 去重键随之从闭包变量 noteChanged 变成快照字段 snap.boardChanged（行为不变：
+    // 闭环提示仍按内容去重，僵尸/可重试提示仍按前缀且不受去重限制）。
+    // 断言跟着**行为**走，不跟着变量名走 —— 否则重构一次就得改一次闸门。
+    assert.ok(/if \(snap\.boardChanged === true && /.test(body),
+      'composeNote 里闭环提示仍要按快照的 boardChanged 去重（2026-11-10 真机：wait_agent 被调 41 次，提示重复推送 51 次）');
+    assert.ok(!/if \(snap\.boardChanged !== true\) return value/.test(body),
+      'composeNote 不许在 boardChanged 为假时整体短路 —— 那会把僵尸提示一起吞掉（它必须不受去重限制）');
+    // 新行为也要钉住：等待**结束之后**必须重算一次，不能拿等之前的快照发回执。
+    // 真机 session-89e330f4 seq=521：队员已在 seq=520 死掉，回执却写着「仍在活动 2 秒前还在动」。
+    assert.ok(/const waited = await teamApi\.waitForChange/.test(body) && /return recompute\(waited\)/.test(body),
+      'wait_agent 必须等完再重算诊断（recompute(waited)）—— 否则等待期间死掉的队员会被报成「仍在活动」');
+  });
+
+  await check('wait_agent：等待**期间**死掉的队员不许被报成「仍在活动」（第八轮 P0 的行为闸门）', async () => {
+    // ── 这是本次修复的**行为**闸门，不是源码正则 ──────────────────────────────────
+    // 真机 session-89e330f4：seq=520 队员 1da74926 以 TOOL_ARGS_INVALID 死掉，
+    // 同一次 wait_agent 的回执（seq=521）却写着「仍在活动 builder-client 2 秒前还在动 —— 没有卡住」。
+    // 原因：旧实现把 orphanNote / workingNote 在 **wait 之前**算好，而 wait_agent 等的
+    // 正是「一条要进我上下文的新消息」—— 死亡通知恰恰是在等待期间才到达的。
+    // 这条闸门把那个时序**真跑一遍**：让 listMembers 第一次回「在跑」、等待期间死掉、
+    // 第二次回「inactive + 账本里有 TOOL_ARGS_INVALID」，断言回执必须反映死亡。
+    const toolsMod = await import(pathToFileURL(path.join(LIB, 'tools.js')).href);
+    const teamRows = () => [
+      { id: 'lead', name: 'lead', role: 'lead', status: 'running' },
+      { id: 'm1', name: 'builder-client', role: 'teammate', status: 'running' },
+    ];
+    // 等待期间发生的事：队员死了，账本记上可重试错误，任务仍挂在它名下。
+    let dead = false;
+    // 死亡在**第二次**枚举名单时发生：第一次是 wait_agent 入口读 rosterRows（还活着），
+    // 第二次是 recompute 在等待结束后重读 —— 这正是真机 seq=520→521 的先后顺序。
+    let listCalls = 0;
+    const ctx = {
+      get: (n) => (n === 'subagents' ? {
+        rootOf: (a) => a,
+        namesOf: () => new Map(),
+        listDescendants: async () => {
+          listCalls += 1;
+          if (listCalls >= 2) dead = true;
+          return dead ? [] : [{ kind: 'child', id: 'm1', name: 'builder-client', activity: 'running' }];
+        },
+        resolveName: () => ({ id: 'm1' }),
+        sendMessage: async () => 'msg-1',
+        interrupt: () => {},
+        startActivation: async () => ({ childId: 'm1' }),
+      } : undefined),
+      on: () => () => {},
+    };
+    // rc.3 的 inbox 等待入口：这里直接模拟「等到了新消息」，并把队员标成死。
+    const leadAgent = {
+      id: 'lead',
+      session: { id: 'lead' },
+      ctx,
+      // 关键：等的那一刻发生死亡（等价于真机上通知在等待期间落进收件箱）。
+      inbox: { nextStep: [{ id: 'n1' }] },
+    };
+    const agentTeams = {
+      ctx,
+      // ⚠️ listMembers 是 teamApi.listMembers 的**首选**路径（rc.2 形状）：计时必须挂在这里，
+    // 挂到 listDescendants 上永远数不到（实测 listCalls 恒 0），闸门就成了摆设。
+      listMembers: () => {
+        listCalls += 1;
+        if (listCalls >= 2) dead = true; // 第二次读 = 等待之后的重算
+        return dead
+          ? [{ id: 'lead', name: 'lead', role: 'lead', status: 'running' },
+             { id: 'm1', name: 'builder-client', role: 'teammate', status: 'inactive' }]
+          : teamRows();
+      },
+      listTasks: () => [{ id: 'task-2', status: 'in_progress', ownerName: 'builder-client', revision: 2 }],
+      getTask: () => undefined,
+      createTask: async () => ({}), updateTask: async () => ({}),
+      isEnabled: () => true, setEnabled: async () => {}, config: {},
+    };
+    const runtimeStub = {
+      truncatedMemberIds: () => [], retriedMemberIds: () => new Map(),
+      appliedMemberRoutes: () => new Map(), appliedMemberRoutes2: undefined,
+      // 账本第一次空、第二次有（模拟死亡发生在等待期间）。
+      failedMemberIds: () => (dead
+        ? new Map([['m1', { kind: 'error', code: 'TOOL_ARGS_INVALID', message: '模型生成的工具参数不是合法 JSON（report_result，5205 字符）' }]])
+        : new Map()),
+      memberIdleMs: () => 2000,
+      historicalMemberNames: async () => [], loadConfig: async () => ({}),
+      preflightRoute: async () => ({ ok: true }), pinSpawnRoute: () => {},
+      recordReport: () => ({ ok: true }),
+    };
+    const defs = toolsMod.teamToolDefinitions({ runtime: runtimeStub, agentTeams, config: {} });
+    const waitDef = new Map(defs.map((d) => [d.name, d])).get('wait_agent');
+    assert.ok(waitDef !== undefined, 'wait_agent 必须存在');
+    const exec = { agent: leadAgent, ctx, signal: new AbortController().signal, rootCallId: 'c-wait' };
+    // inbox 有待处理输入 ⇒ 立刻返回；「等到之后」的重算仍然必须发生（recompute 不依赖是否真等）。
+    const out = await waitDef.execute({ timeout_ms: 10000 }, exec);
+    assert.ok(listCalls >= 2,
+      '等待结束后必须**重读名单**（只读一次 = 拿的是等待前快照，正是真机 seq=521 的病）：listCalls=' + listCalls);
+    const diag = Array.isArray(out?.diagnostics) ? out.diagnostics.join(' | ') : '';
+    // ① 不许再说「仍在活动」—— 那是死之前的旧快照（真机 seq=521 的原话）。
+    assert.ok(!diag.includes(roster.STILL_WORKING_PREFIX),
+      '等待期间已经死掉的队员绝不能被报成「仍在活动」：' + diag);
+    // ② 必须把「可以救活」摆出来，并点名它名下挂着的任务。
+    assert.ok(diag.includes(roster.RETRIABLE_STALL_PREFIX),
+      '等待回执必须告诉 Lead「这个失败可以救活、先别自己接手」：' + diag);
+    assert.ok(diag.includes('builder-client'), '必须点名是哪个队员：' + diag);
+    assert.ok(diag.includes('task-2'), '必须点名它名下还挂着的任务：' + diag);
+  });
+
+  await check('wait_agent 的 no-active-peer 分支也必须重算诊断（第八轮 M9 变异实证）', async () => {
+    // 这条分支**不进真实等待**，所以最初的行为闸门覆盖不到它 —— 变异实测：
+    // 把它从 recompute 退回 withNote，那条「等待期间死掉」的闸门仍然全绿（M9 存活）。
+    // 但它是真缺陷：rosterRows 读完之后到返回之间同样有窗口，队员可能恰好在这一刻失败。
+    const toolsMod = await import(pathToFileURL(path.join(LIB, 'tools.js')).href);
+    let dead = false;
+    let listCalls = 0;
+    // 名单：只有 Lead 自己活着 ⇒ 走 no-active-peer 早退分支。
+    const ctx = {
+      get: (n) => (n === 'subagents' ? {
+        rootOf: (a) => a, namesOf: () => new Map(),
+        listDescendants: async () => [],
+        resolveName: () => ({ id: 'm1' }), sendMessage: async () => 'x',
+        interrupt: () => {}, startActivation: async () => ({ childId: 'm1' }),
+      } : undefined),
+      on: () => () => {},
+    };
+    const leadAgent = { id: 'lead', session: { id: 'lead' }, ctx };
+    const agentTeams = {
+      ctx,
+      listMembers: () => {
+        listCalls += 1;
+        // 第一次（入口 rosterRows）看得见一个 running 队员 —— 不过滤掉它就走不到这一支；
+        // 第二次（recompute）它已经死了。真实时序就是这样。
+        if (listCalls >= 2) dead = true;
+        // ⚠️ 入口那一次**必须不含 running 队员**，否则会进真实等待（10 秒）而不是早退分支。
+        // 但 recompute 又必须能看见它 —— 所以入口给 inactive、重算给「刚死 + 账本有它」。
+        // 这正是真机时序：队员在 rosterRows 读完那一刻还是 inactive，随后被判定死亡。
+        return [
+          { id: 'lead', name: 'lead', role: 'lead', status: 'running' },
+          { id: 'm1', name: 'builder-client', role: 'teammate', status: 'inactive' },
+        ];
+      },
+      listTasks: () => [{ id: 'task-2', status: 'in_progress', ownerName: 'builder-client', revision: 2 }],
+      getTask: () => undefined, createTask: async () => ({}), updateTask: async () => ({}),
+      isEnabled: () => true, setEnabled: async () => {}, config: {},
+    };
+    const runtimeStub = {
+      truncatedMemberIds: () => [], retriedMemberIds: () => new Map(),
+      appliedMemberRoutes: () => new Map(),
+      failedMemberIds: () => (dead
+        ? new Map([['m1', { kind: 'error', code: 'TOOL_ARGS_INVALID', message: '工具参数不是合法 JSON' }]])
+        : new Map()),
+      memberIdleMs: () => 2000,
+      historicalMemberNames: async () => [], loadConfig: async () => ({}),
+      preflightRoute: async () => ({ ok: true }), pinSpawnRoute: () => {},
+      recordReport: () => ({ ok: true }),
+    };
+    const waitDef = new Map(toolsMod.teamToolDefinitions({ runtime: runtimeStub, agentTeams, config: {} })
+      .map((d) => [d.name, d])).get('wait_agent');
+    const exec = { agent: leadAgent, ctx, signal: new AbortController().signal, rootCallId: 'c-no' };
+    const out = await waitDef.execute({ timeout_ms: 10000 }, exec);
+    // 确实是那一支（不是真等）。
+    assert.ok(out?.noProgress !== undefined, '前提不成立：没走到 no-active-peer 分支：' + JSON.stringify(out));
+    const diag = Array.isArray(out.diagnostics) ? out.diagnostics.join(' | ') : '';
+    assert.ok(diag.includes(roster.RETRIABLE_STALL_PREFIX),
+      'no-active-peer 分支也必须重算诊断（退回 withNote 就看不到刚死的队员）：' + diag);
+    assert.ok(!diag.includes(roster.STILL_WORKING_PREFIX),
+      'no-active-peer 分支不许给出「仍在活动」的旧快照：' + diag);
+  });
+
+  await check('自动唤醒档：页面半的常量必须与 roster 的真值一致（改一处忘另一处当场红）', () => {
+    // 页面半跑在 bundle 里，不加载 lib/roster.js（见 client.js:2651 的注释），
+    // 所以 AUTO_WAKE_MAX 在那边内联了一份副本。两份数字漂移 =
+    // 界面上写着「最多 2 次」而实际是 3 次，用户据此判断何时该自己接手会算错。
+    const clientSrc = readFileSync(path.join(__dirname, '..', 'lib', 'client.js'), 'utf8');
+    const m = /const AUTO_WAKE_MAX_UI = (\d+)/.exec(clientSrc);
+    assert.ok(m !== null, 'client.js 里必须有 AUTO_WAKE_MAX_UI 常量（配置页要显示次数上限）');
+    assert.equal(Number(m[1]), roster.AUTO_WAKE_MAX,
+      'AUTO_WAKE_MAX_UI 与 roster.AUTO_WAKE_MAX 必须相等（现在是 ' + m[1] + ' vs ' + roster.AUTO_WAKE_MAX + '）');
+    // 默认档也要一致：页面初始草稿写死了 'always'，roster 的默认档也必须还是它。
+    assert.equal(roster.AUTO_WAKE_DEFAULT, 'always',
+      'roster 的默认档变了，client.js 里那两个 useState(\'always\') 初始值也要跟着改');
+    assert.ok(/React\.useState\('always'\)/.test(clientSrc),
+      'client.js 的 autoWake 初始草稿必须是 always（与 AUTO_WAKE_DEFAULT 对齐）');
+  });
+
+  await check('可重试失败：TOOL_ARGS_INVALID 必须被判成「可以救活」，真死法不许（第八轮真机 session-89e330f4）', () => {
+    // 真机事故（用户投诉原文）：「这个队员报错了……但是 lead 没有唤醒这个队员而是放弃了这个
+    // 队员！自行接手相关的任务！这很不符合整个智能体团队的设定！」
+    // 子会话 seq=888 的 turn/end：
+    //   {"kind":"error","error":{"code":"TOOL_ARGS_INVALID",
+    //    "message":"模型生成的工具参数不是合法 JSON（report_result，5205 字符），本次调用已丢弃。…直接重试即可…"}}
+    // 判定必须只看**事实**：有 code 认 code，无码才认正文；无法归类一律不当可重试。
+    const { isRetriableTurnEnd } = roster;
+    assert.equal(isRetriableTurnEnd({ kind: 'error', code: 'TOOL_ARGS_INVALID' }), true,
+      '带 TOOL_ARGS_INVALID 的错误码必须判成可重试（这是本次投诉的那一次）');
+    // code 优先于正文：code 说不重试，正文写着「直接重试即可」也不许翻案。
+    assert.equal(isRetriableTurnEnd({ kind: 'error', code: 'TOOL_EXECUTOR_UNAVAILABLE', message: '直接重试即可' }), false,
+      'code 必须优先于正文——否则「执行器被抽走」这种真死法会被误判成可救');
+    // 老宿主 / rc.2 只给 message 时按正文特征识别。
+    assert.equal(isRetriableTurnEnd({ kind: 'error', message: '模型生成的工具参数不是合法 JSON（report_result，5205 字符）' }), true,
+      '没有 code 时（rc.2）必须能按正文认出这一类');
+    // 真死法不许被放进来：宁可漏判，也不误导 Lead 去唤醒一个真的没了的队员。
+    assert.equal(isRetriableTurnEnd({ kind: 'error', message: 'The selected tool executor is unavailable.' }), false,
+      '执行器不可用是真死法，绝不许判成可重试');
+    assert.equal(isRetriableTurnEnd({ kind: 'aborted' }), false, 'aborted 是被人掐掉的，不是可重试错误');
+    assert.equal(isRetriableTurnEnd({ kind: 'completed' }), false, 'completed 根本不是失败');
+    assert.equal(isRetriableTurnEnd(null), false, 'null 不许抛错');
+    assert.equal(isRetriableTurnEnd({ kind: 'error' }), false, '没有正文也没有码 = 无事实，不许猜');
+    // 「JSON」单词本身不算特征（正常步骤也会提到 JSON），必须是稳定片段。
+    assert.equal(isRetriableTurnEnd({ kind: 'error', message: '我读了这个 JSON 文件' }), false,
+      '单独一个 JSON 词不算可重试特征（否则正常失败的队员会被建议唤醒）');
+  });
+
+  await check('可重试失败：必须给出「先 wake 别接手」的动作，且与僵尸提示并存', () => {
+    const { retriableStallNote, RETRIABLE_STALL_PREFIX, isRetriableTurnEndForTest } = roster;
+    assert.equal(typeof isRetriableTurnEndForTest, 'function', '测试缝必须导出（与 stripRelayEnvelopeForTest 同法）');
+    const rows = [
+      { id: 'lead', name: 'lead', role: 'lead' },
+      { id: 'a1', name: 'builder-client', role: 'teammate' },
+      { id: 'a2', name: 'builder-host', role: 'teammate' },
+    ];
+    const failed = new Map([
+      ['a1', { kind: 'error', code: 'TOOL_ARGS_INVALID', message: '工具参数不是合法 JSON' }],
+      ['a2', { kind: 'error', code: 'TOOL_EXECUTOR_UNAVAILABLE', message: '执行器不可用' }],
+    ]);
+    const tasks = [{ id: 'task-2', status: 'in_progress', ownerName: 'builder-client', revision: 2 }];
+    const note = retriableStallNote(rows, failed, tasks);
+    assert.ok(typeof note === 'string' && note.startsWith(RETRIABLE_STALL_PREFIX),
+      '提示必须以固定前缀开头（去重靠 startsWith）：' + String(note));
+    assert.ok(note.includes('builder-client'), '必须点名那个可救的队员：' + note);
+    assert.ok(!note.includes('builder-host'), '真死掉的队员绝不能被说成「可以救活」：' + note);
+    assert.ok(note.includes('wake_teammate'), '必须给出具体动作 wake_teammate，而不是含糊的「考虑一下」：' + note);
+    assert.ok(note.includes('task-2'), '必须点名它名下挂着的任务（那是「别自己接手」最硬的证据）：' + note);
+    // 没有任何可重试失败时不许返回一句空话。
+    assert.equal(retriableStallNote(rows, new Map(), tasks), undefined, '没有可救者时必须返回 undefined');
+    assert.equal(retriableStallNote(rows, new Map([['a2', { kind: 'error', code: 'TOOL_EXECUTOR_UNAVAILABLE' }]]), tasks), undefined,
+      '只有真死法时必须返回 undefined（否则会把 Lead 推去唤醒一个没了的队员）');
+  });
+
+  await check('可重试失败：list_agents 的队员行必须带「可以救活」，但真死法不带', () => {
+    const rows = [
+      { id: 'a1', name: 'builder-client', role: 'teammate', diagnostics: [] },
+      { id: 'a2', name: 'builder-host', role: 'teammate', diagnostics: [] },
+    ];
+    const failed = new Map([
+      ['a1', { kind: 'error', code: 'TOOL_ARGS_INVALID', message: '工具参数不是合法 JSON' }],
+      ['a2', { kind: 'error', code: 'TOOL_EXECUTOR_UNAVAILABLE', message: '执行器不可用' }],
+    ]);
+    const out = roster.annotateFailedMembers(rows, failed);
+    const a1 = out.find((r) => r.id === 'a1');
+    const a2 = out.find((r) => r.id === 'a2');
+    const a1Text = (a1.diagnostics || []).join(' | ');
+    const a2Text = (a2.diagnostics || []).join(' | ');
+    assert.ok(a1Text.includes('wake_teammate'),
+      '可重试的失败行必须包含「先 wake_teammate」的行动指引（旧文案只说「它死了」，暗示删掉）：' + a1Text);
+    assert.ok(a1Text.includes(roster.TURN_FAILED_DIAGNOSTIC_PREFIX),
+      '行动指引必须拼在原前缀后面，不能替换掉「它没有正常收尾」这条事实');
+    assert.ok(!a2Text.includes('wake_teammate'),
+      '真死法不许建议唤醒（否则 Lead 会去叫醒一个已经没了的队员）：' + a2Text);
+    // 幂等：同一条账本重复标注不许叠出第二份。
+    const twice = roster.annotateFailedMembers(out, failed);
+    assert.equal((twice.find((r) => r.id === 'a1').diagnostics || []).length,
+      (a1.diagnostics || []).length, '重复标注必须幂等（同一行不许出现两份同样的提示）');
   });
 
   await check('所有固定前缀常量都必须真的出现在对应提示的开头（去重靠 startsWith）', () => {
@@ -6473,7 +6730,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2582-2399）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2680-2499）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
