@@ -109,6 +109,8 @@ const FILES = [
   'tools/client-smoke-test.cjs',
   // 2026-12-07：共享任务板的「真实数据 + 真实源码」渲染闸门（已安装副本里也要能跑）。
   'tools/taskboard-render.cjs',
+  // 2026-12-07：工作区实时性/内容缺口的只读取证工具（WORKSPACE-DEEP-AUDIT 里所有数字的来源）。
+  'tools/workspace-audit.cjs',
   'tools/emergency-disable.cjs',
   'tools/install.cjs',
   'tools/repair.cjs',

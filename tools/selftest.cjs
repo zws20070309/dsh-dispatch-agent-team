@@ -3400,6 +3400,40 @@ function functionBodyOf(source, needle) {
     assert.ok(tip.includes('flatText(task.id)') && tip.includes('flatText(task.subject)'),
       'tasksOf 没走 flatText（标题里的换行会进悬停提示）');
   });
+  await check('工作区审计文档：里面引用的命令与工具必须真实存在（文档不许引用不存在的脚本）', async () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const docPath = path.join(PLUGIN_DIR, 'WORKSPACE-DEEP-AUDIT-2026-12-07.md');
+    assert.ok(fs.existsSync(docPath), 'WORKSPACE-DEEP-AUDIT-2026-12-07.md 不在仓库根（用户要求放到工作区里）');
+    const doc = fs.readFileSync(docPath, 'utf8');
+    const cmds = [...doc.matchAll(/node (tools\/[\w-]+\.(?:cjs|mjs))/g)].map((m) => m[1]);
+    // ① **先**核「引用的脚本真实存在」：这是最根本的一条（文档指向不存在的文件 =
+    //    读者照抄会直接失败）。顺序很重要 —— 先查主命令缺失会把这条更严重的问题盖掉。
+    assert.ok(cmds.length >= 1, '文档里一条可跑命令都没有（那就成了一纸空谈）');
+    for (const rel of [...new Set(cmds)]) {
+      assert.ok(fs.existsSync(path.join(PLUGIN_DIR, rel)), '文档引用了不存在的脚本：' + rel);
+    }
+    // ② 再核「复现路径没被砍」：主命令 + 至少一条分节。
+    assert.ok(/node tools\/workspace-audit\.cjs\s+#\s*四节全跑/u.test(doc),
+      '文档缺了「node tools/workspace-audit.cjs  # 四节全跑」这一行（复现入口）');
+    assert.ok(cmds.length >= 2, '文档里的可跑命令少于 2 条（主命令被改坏/删掉了？实际 ' + cmds.length + ' 条）');
+    // ② 审计工具必须真的能跑（--section fields 最便宜，且不读会话日志）。
+    const { execFileSync } = require('node:child_process');
+    const out = execFileSync(process.execPath, [path.join(PLUGIN_DIR, 'tools', 'workspace-audit.cjs'), '--section', 'fields'],
+      { cwd: PLUGIN_DIR, encoding: 'utf8', stdio: 'pipe' });
+    assert.ok(out.includes('node 字段总数'), 'workspace-audit 的 fields 节没有输出预期内容：' + out.slice(0, 200));
+    // ③ 文档里那张「字段覆盖」结论必须与工具真实输出一致（防止文档与代码各说各话）。
+    const unused = /前端一次都没读过的: (.+)/.exec(out);
+    assert.ok(unused !== null, 'workspace-audit 没报「前端一次都没读过的」那一行');
+    // ⚠️ 判据不能是「文档里出现这个词就行」：`generatingMs` 在别的段落也可能出现，
+    // 那样删掉结论表也照样绿（第一版就这么放过了变异 D2）。要求的是**结论行**里逐个列出。
+    const consumeLine = doc.split('\n').filter((line) => line.includes('前端消费') === false && line.includes('**没有**')).join('\n');
+    for (const field of unused[1].split(',').map((s) => s.trim()).filter((s) => s !== '' && s !== '（无）')) {
+      assert.ok(consumeLine.includes(field),
+        '文档的「字段覆盖」结论表里漏了工具实测出来的未消费字段：' + field + '（文档与代码已经不同步）');
+    }
+    return true;
+  });
   console.log('');
   console.log('lib/status-pump.js（状态文件落盘的串行 pass 泵，deepseek Passes.pump 语义）');
 
