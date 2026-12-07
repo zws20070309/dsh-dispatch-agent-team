@@ -673,7 +673,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3095）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3255）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -3434,7 +3434,62 @@ function functionBodyOf(source, needle) {
     }
     return true;
   });
-  console.log('');
+  await check('画布角标实时源：transient live-chunk 折成活动状态（形状与官方逐字对齐）', () => {
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+    // ① 必须真的有这条通道，且用的是官方 eventSource（不是自造数据源）。
+    assert.ok(/const canvasFeeds = new Map\(\)/u.test(src), '没有全队订阅表 canvasFeeds（角标只能读滞后的持久事件）');
+    assert.ok(/function wsSyncCanvasFeeds\(state\)/u.test(src), '没有 wsSyncCanvasFeeds（订阅没人建立/收尾）');
+    assert.ok(/function wsReleaseCanvasFeeds\(\)/u.test(src), '没有 wsReleaseCanvasFeeds（retain 会漏放）');
+    assert.ok(/sessions\.retain\(target, \{ source: BRIDGE_RETAIN_SOURCE \}\)/u.test(src),
+      'retain 没有走官方 sessions.retain（自造通道都拿不到 eventSource）');
+    // ② 订阅必须在渲染**之前**同步：晚一步就要等下一帧。
+    const applyFn = src.slice(src.indexOf('function wsApplyGraph('), src.indexOf('function wsOpenDrawer('));
+    const syncAt = applyFn.indexOf('wsSyncCanvasFeeds(state)');
+    const renderAt = applyFn.indexOf('wsRender(state)');
+    assert.ok(syncAt >= 0 && renderAt > syncAt, 'wsSyncCanvasFeeds 必须在 wsRender 之前（否则角标慢一帧）');
+    // ③ 关工作区必须释放（引用计数，漏一个永久占一格）。
+    const closeFn = src.slice(src.indexOf('function closeWorkspace()'), src.indexOf('function apply(ctx)'));
+    assert.ok(closeFn.includes('wsReleaseCanvasFeeds()'), 'closeWorkspace 没有释放全队订阅（retain 泄漏）');
+    // ④ 折叠判据必须认官方那三种 delta（形状已在官方 expandAssistantStream 里逐字核对）。
+    // ⚠️ 切片方向要按**真实函数顺序**：wsActivityFromEntries 排在 wsSyncCanvasFeeds **之后**，
+    // 写成 from<to 会切出空串（第一版就这么假红过）。这里切到下一个函数头为止。
+    const foldStart = src.indexOf('function wsActivityFromEntries(');
+    // 下一个函数是 bridgeQuestionCard（wsActivityFromEntries 之后紧接它）。
+    const foldEnd = src.indexOf('function bridgeQuestionCard(', foldStart);
+    assert.ok(foldStart >= 0 && foldEnd > foldStart, 'wsActivityFromEntries 的切片边界找不到（结构变了）');
+    const foldFn = src.slice(foldStart, foldEnd);
+    for (const kind of ['reasoning-delta', 'text-delta', 'tool-call-delta']) {
+      assert.ok(foldFn.includes("'" + kind + "'"), 'wsActivityFromEntries 没认 ' + kind + '（官方 expandAssistantStream 会产出它）');
+    }
+    // ⑤ 指纹必须含实时状态种类（否则「思考→生成」时图数据没变、早返回、角标不重画）。
+    // ⚠️ 判据必须落在**指纹函数体内**：`wsLiveFingerprintOf(n.name)` 在另一处也被调用
+    // （实时重画那条 `const key = nodes.map(...)`），全文搜会假绿 —— 变异 L4 就这么放过了一次。
+    const fpStart2 = src.indexOf('function wsFingerprint(graph)');
+    const fpEnd2 = src.indexOf('function wsLoad(', fpStart2);
+    assert.ok(fpStart2 >= 0 && fpEnd2 > fpStart2, 'wsFingerprint 的切片边界找不到（结构变了）');
+    const fpBody = src.slice(fpStart2, fpEnd2);
+    assert.ok(fpBody.includes('wsLiveFingerprintOf(n.name)'), '指纹没算实时状态：角标变了也不重画');
+    // ⑥ 实时那一段**不许**含时间戳（含了会让指纹恒变、轮询永远停在快档）。
+    const fpStart = src.indexOf('function wsLiveFingerprintOf(');
+    const fpEnd = src.indexOf('function wsFingerprint(', fpStart);
+    assert.ok(fpStart >= 0 && fpEnd > fpStart, 'wsLiveFingerprintOf 的切片边界找不到（结构变了）');
+    const fpFn = src.slice(fpStart, fpEnd);
+    assert.ok(!/\.since|\.at\b/u.test(fpFn), 'wsLiveFingerprintOf 把时间戳也算进去了（指纹恒变，轮询永远 1.2s）');
+    // ⑦ 同一状态连续到达不许刷新起点（否则「已持续 N 秒」永远显示 0s）。
+    assert.ok(/slot\.latest\.kind === next\.kind/u.test(src), '同状态没有保持起点（时长会一直归零）');
+    // ⑧ 实时数据为空时必须**退回**画布那份值（历史快照/团队已结束没有活体 eventSource）。
+    const actStart = src.indexOf('function wsActivityOf(node)');
+    const actEnd = src.indexOf('function wsActChip(', actStart);
+    assert.ok(actStart >= 0 && actEnd > actStart, 'wsActivityOf 的切片边界找不到（结构变了）');
+    const actFn = src.slice(actStart, actEnd);
+    assert.ok(/if \(live !== null\)/u.test(actFn) && /node\.activity/u.test(actFn),
+      'wsActivityOf 没有「实时优先、画布兜底」两条路（历史画布会一张角标都没有）');
+    // ⑨ 新增的三句 tip 必须中英各一份。
+    for (const key of ['wsActTipThinking', 'wsActTipReplying', 'wsActTipGeneric']) {
+      const dup = src.split(key + ':').length - 1;
+      assert.equal(dup, 2, key + ' 应在 zh/en 两张表各出现一次，实际 ' + dup + ' 次');
+    }
+  });  console.log('');
   console.log('lib/status-pump.js（状态文件落盘的串行 pass 泵，deepseek Passes.pump 语义）');
 
   await check('statusPump：同一时刻至多一个 write 在跑，串行不交错', async () => {

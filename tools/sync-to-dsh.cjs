@@ -111,6 +111,8 @@ const FILES = [
   'tools/taskboard-render.cjs',
   // 2026-12-07：工作区实时性/内容缺口的只读取证工具（WORKSPACE-DEEP-AUDIT 里所有数字的来源）。
   'tools/workspace-audit.cjs',
+  // 2026-12-07：画布角标实时的端到端闸门（真实函数源码 + 官方 transient 形状）。
+  'tools/live-activity-e2e.cjs',
   'tools/emergency-disable.cjs',
   'tools/install.cjs',
   'tools/repair.cjs',

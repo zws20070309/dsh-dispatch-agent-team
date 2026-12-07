@@ -636,6 +636,7 @@ node tools/drift-check.cjs        # 官方实现假设校验（升级后必跑�
 node tools/integration-test.cjs   # 真链路集成测试
 node tools/client-smoke-test.cjs  # 浏览器半渲染冒烟
 node tools/taskboard-render.cjs   # 共享任务板：真实会话数据 + 真实渲染源码
+node tools/live-activity-e2e.cjs  # 画布角标实时：真实折叠源码 + 官方 transient 形状
 node tools/repair.cjs             # 安装状态体检（bundles / junction / 文件齐全）
 ```
 

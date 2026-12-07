@@ -12,11 +12,13 @@
 
 ## 0. 先说结论（三句话）
 
-1. **卡片右上角的角标在结构上做不到实时**（不是「实现得不好」，是**数据源里没有中间状态**）：
-   它的数据源是**持久事件**，而 `assistant/message` 只在**整步结算**时落盘。
+1. **角标曾经是结构上做不到实时的**（原因：数据源里没有中间状态），**本轮已修**。
+   旧路径的数据源是**持久事件**，而 `assistant/message` 只在**整步结算**时落盘。
    本机实测 `step/start → assistant/message`
    **p50 ≈ 6.0s、p90 ≈ 16.7s、p99 ≈ 46s、max = 322s**（5,258 步，12 个会话，2026-12-07T07:48Z）。
-   也就是说：一张卡片的角标会在「思考中」上停 6 秒到 5 分钟，而模型其实早就开始说话了。
+   也就是说：旧实现的一张卡片会在「思考中」上停 6 秒到 5 分钟，而模型其实早就开始说话了。
+   **修法（已落地）**：画布现在和聊天框吃**同一份**官方 `eventSource`，把 transient 的
+   `assistant/live-chunk` 折成活动状态 —— 见 §2.6。
 2. **点开卡片后右侧的聊天框，实时性靠的是官方那份 eventSource（这一半是对的），但内容有实质缺口**：
    团队消息行在**这 12 个样本里**是 0 条（全库另有 320 条，见 §3.2）、**7.0% 的行被 2000 码元截断**。
    数字随会话继续写入而漂移，判据看比例不看绝对值（见文首「关于本文里的数字」）。
@@ -37,14 +39,14 @@
 
 代码位置：
 
-- 画布轮询：`lib/client.js:9302`（`FAST_MS = 1200` / `SLOW_MS = 5000`），档位由 `state.changedRecently` 决定（`lib/client.js:9305`）。
-- 抽屉轮询：`lib/client.js:8281-8286`（`DRAWER_FAST_MS = 1200` / `DRAWER_SLOW_MS = 3000` / `DRAWER_LIVE_MS = 10000`）。
-- 抽屉推送：`lib/client.js:8206-8262`，订阅 `live.eventSource.subscribe(onFeed)`，每个 token publish 一次，
-  用 `requestAnimationFrame` 合并到一帧（`lib/client.js:8212-8213`）。
+- 画布轮询：`lib/client.js:9558`（`FAST_MS = 1200` / `SLOW_MS = 5000`），档位由 `state.changedRecently` 决定。
+- 抽屉轮询：`lib/client.js:8498` 起（`DRAWER_FAST_MS = 1200` / `DRAWER_SLOW_MS = 3000` / `DRAWER_LIVE_MS = 10000`）。
+- 抽屉推送：订阅 `live.eventSource.subscribe(onFeed)`，每个 token publish 一次，
+  用 `requestAnimationFrame` 合并到一帧。
 
 > **关键不对称**：抽屉有一份会推送的实时源，画布**没有**。画布只有轮询，而且轮询读的是持久事件。
-> 这不是实现偷懒 —— 官方 `eventSource` 是按「retain 某个会话」拿到的（`lib/client.js:138`），
-> 画布要同时看 N 个会话，现在的桥只 retain 一个（打开抽屉时那一个）。
+> **这条不对称已在 2026-12-07 补上**（画布现在也 retain 全队，见 §2.6）。
+> 在此之前它只 retain 一个，是因为 `bridgeRetain`（`lib/client.js:120`）是单会话的。
 
 ---
 
@@ -73,7 +75,7 @@
 ### 2.2 transient 事件根本不在这条链上
 
 官方把流式 token 折成 `assistant/live-chunk` 的 **transient** 行，只存在于 `eventSource` 窗口里
-（`lib/client.js:62-66` 记的就是这件事，`lib/client.js:377` 的 `wsFoldLive` 也只认这个类型）。
+（`lib/client.js:63` 记的就是这件事，`wsFoldLive` 也只认这个类型）。
 
 我扫了 12 个最新会话的**整份持久日志**，事件类型直方图里**没有任何** live/chunk/stream 类事件：
 
@@ -128,20 +130,98 @@
 
 ### 2.5 还有一层：数据没变时指纹让整帧跳过
 
-`wsApplyGraph`（`lib/client.js:7443-7457`）在指纹相同的时候**直接 return**，只同步底栏与停止键。
-`wsFingerprint`（`lib/client.js:7295`）算进了 `activity` 与 `activitySince`，所以角标变化会进指纹 ——
+`wsApplyGraph`（`lib/client.js:7657`）在指纹相同的时候**直接 return**，只同步底栏与停止键。
+`wsFingerprint`（`lib/client.js:7503`）算进了实时状态种类，所以角标变化会进指纹 ——
 这一点是对的。但反过来说：**角标不变的那些轮次里，卡片一个字节都不会重画**，
 所以即便宿主那边角标变了、只是没进指纹，也不会被察觉。
 
 当前实现是安全的（`n.activity` 在指纹里），但这是**约定**而不是**结构保证** —— 详见 §6 的 P2-3。
 
+### 2.6 【已修】本轮把角标接到了官方 eventSource 上（2026-12-07）
+
+上面 §2.1–§2.5 描述的是**旧实现**。这一轮已经改掉，做法与验证如下。
+
+#### 为什么只能在浏览器半做
+
+实测两处：
+
+- **宿主侧拿不到**：`dsh-session` 的 Session 里 `eventSource` / `transient` / `live-chunk` 各出现 **0 次**；
+- **浏览器侧拿得到**：官方 `sessions.retain(id)` 的 binding 上就有 `eventSource`
+  （`lib/client.js:138` 早就在用，只是此前只有抽屉用）。
+
+所以实时通道只能开在浏览器半。
+
+#### 改了什么（全部在 `lib/client.js`）
+
+| 件 | 作用 |
+|---|---|
+| `canvasFeeds`（Map） | 成员名 → 该会话的 eventSource 订阅槽 |
+| `wsSyncCanvasFeeds(state)` | 每帧按名单增删订阅（**幂等**：已有的跳过、消失的收掉） |
+| `wsReleaseCanvasFeeds()` | `closeWorkspace` 时**全部**释放（retain 是引用计数，漏一个永久占一格） |
+| `wsActivityFromEntries(entries)` | 把 transient chunk 折成 `{kind, since, tool}` |
+| `wsLiveActivity(name)` | 对外取「此刻在干什么」 |
+| `wsLiveFingerprintOf(name)` | 进指纹的那一小段（**不含**时间戳） |
+| `state.onLiveChange` | 状态种类变了 → 200ms 节流后就地重画角标 |
+
+#### 折叠判据与官方逐字对齐
+
+官方 `ClientAssistantStream.acceptFrame` 产出的 transient 行形状（asar 实读）：
+
+```
+{ type: 'transient', event: { type: 'assistant/live-chunk', seq, time,
+                             data: { attemptId, turn, step, chunk: frame.chunk } } }
+```
+
+而 `chunk` 的三种 delta 由 `expandAssistantStream` 产出（同文件，逐字核对）：
+`text-delta` / `reasoning-delta` / `tool-call-delta`（后者带 `name` 与 `argumentsDelta`）。
+
+折叠规则（**最后到的那个 delta 决定状态**，与官方 BlockAssembler 同口径）：
+
+| chunk.type | 状态 |
+|---|---|
+| `reasoning-delta` | `thinking` |
+| `text-delta` | `replying` |
+| `tool-call-delta` | `tool` + 工具名 |
+| 其它（block-end / usage / finish） | 不改变状态 |
+
+#### 四条不变式（都有变异钉住）
+
+1. **同一状态连续到达不刷新起点** —— 否则「已持续 N 秒」永远显示 0s（与 `graph.js:345` 的 `touchActivity` 同一条）。
+2. **指纹只含种类与工具名，不含时间戳** —— 含了会让「数据变了」恒真，自适应轮询永远停在 1.2s 快档。
+3. **实时为空时必须退回画布那份值** —— 历史快照 / 团队已结束没有活体 eventSource，
+   不退回的话历史画布会一张角标都看不到（那是倒退）。
+4. **关闭工作区必须全部释放** —— retain 是引用计数（`retainScope` → `retainedBy[source] += 1`，
+   `count === 0` 才 retire），漏放 N 个就是 N 格永久泄漏。
+
+#### 顺带修掉的一个真 bug
+
+任务板在`wsRender`末尾会重画，但**实时重画那条路径没有调它** —— 会出现
+「卡片说在跑、任务板说没动」的矛盾。已在 `onLiveChange` 的重画里补上 `wsTaskBoard(state)`。
+
+#### 验证
+
+- 新增闸门 `tools/live-activity-e2e.cjs`：跑 `wsActivityFromEntries` / `wsLiveFingerprintOf` 的**真实源码**，
+  喂官方形状的 entries，验「思考 → 生成 → 调工具」三阶段 + 起点不漂 + 指纹不被时间戳污染。**11/11**。
+- selftest 新增一条：钉住通道存在、订阅在渲染**之前**、关闭释放、三种 delta 都认、
+  指纹落在**函数体内**（不是全文搜）、tip 中英各一份。
+- 变异 **8/8 全部被杀死**（不建订阅 / 不释放 / 不认 reasoning-delta / 指纹不含实时 /
+  指纹塞时间戳 / 同状态刷新起点 / 不退回画布值 / 缺 tip 文案）。
+- 过程中 client-smoke-test 抓到一次**我自己的真 bug**：重画块初次错放在模块级
+  （那里没有 `state`），factory 一执行就 `ReferenceError`、整页白屏 —— 已移到 `openWorkspace` 内部。
+
+#### 代价（如实）
+
+N 个成员 = N 份 eventSource 订阅，每个 token 都会回调一次。
+回调里**只累加计数、不碰 DOM**，重画统一节流到 200ms 且只在**状态种类真的变了**时才发生。
+所以稳态成本是「N 次空调用 / token」，不是「N 次 DOM 操作 / token」。
+真实 N=12 团队下的 CPU 占用我**没有量过**，这是 §7 的待验项之一。
 ---
 
 ## 3. 聊天框：实时性对了，内容有缺口
 
 ### 3.1 实时这条是对的，得说清楚为什么
 
-抽屉打开时 `bridgeRetain(node.id)`（`lib/client.js:8193`）拿到官方**同一个** `eventSource`，
+抽屉打开时 `bridgeRetain(node.id)` 拿到官方**同一个** `eventSource`，
 订阅后每个 token 都 publish（`:8206`），用 rAF 合并到一帧重画（`:8212-8221`）。
 这条路径是真的实时 —— 和官方聊天框同帧。这部分没有问题，不需要改。
 
@@ -229,7 +309,7 @@ source 键 = kind, form, senderSessionId
 ### 3.4 缺口三：7.0% 的行被截断在 2000 码元
 
 `LINE_MAX = 2000`（`lib/graph.js:1914`），`clipLine` 在 `:2834-2835`。
-被截的行带 `truncated: true` + `hasDetail`，前端画一个「展开全文」的披露行（`lib/client.js:8119` 的 `row.hasDetail === true` 分支），
+被截的行带 `truncated: true` + `hasDetail`，前端画一个「展开全文」的披露行（`lib/client.js:7913` 的 `row.hasDetail === true` 分支），
 点开走 `team-detail`（取数在 `wsCopyTextFor`）。**这条设计是对的**（每 1.2s 轮询不能带全文）。
 
 但要注意：**619 / 8,857 = 7.0% 的行**在聊天框里是断尾的，用户不点开就看不到后半段。
@@ -364,13 +444,17 @@ source 键 = kind, form, senderSessionId
 
 ### P0：会误导用户判断的事实错误
 
-**P0-1 角标在 62% 的步里滞后超过 5 秒**
+**P0-1（已修）角标在 62% 的步里滞后超过 5 秒**
 
 - 依据：`lib/graph.js:345`（唯一写入口）+ 九个持久事件写点（§2.1 表）+ 实测 p50 ≈ 6.0s / p90 ≈ 16.7s。
 - 用户感知：卡片写着「思考中」，而模型早在说话。
 - 修法方向见 §5.3；不改的话，至少要把文案改成「最近一次记录到的动作」而不是「此刻在做的事」。
 
-**P0-2 `replying` 状态出现率只有 `tool` 的 2.1%**
+**P0-2（已修）`replying` 状态出现率只有 `tool` 的 2.1%**
+
+> 这两条的修法都在 §2.6：接上官方 eventSource 后，`replying` 不再依赖
+> 「`assistant/message` 最后一块是 text」那个罕见条件 ——
+> transient 的 `text-delta` 一出现就是 `replying`，与模型真实在说话同步。
 
 - 依据：`lib/graph.js:398-401` 只在 `assistant/message` 最后一块是 text 时写；实测 114 vs 5,314。
 - 用户感知：永远看不到「正在回复」，看到的几乎全是「思考中」和「调用工具」。
@@ -389,7 +473,7 @@ source 键 = kind, form, senderSessionId
 **P1-1 聊天框里 7.0% 的行是断尾的**
 
 - 依据：`LINE_MAX = 2000`（`lib/graph.js:1914`），实测 619 / 8,857（≈ 7.0%，2026-12-07T07:48Z）。
-- 已有「展开全文」补救（`lib/client.js:8119` 的 `row.hasDetail === true` 分支），但**行本身没有任何视觉标记说它被截过**（只有点开才知道）。
+- 已有「展开全文」补救（`lib/client.js:7913` 的 `row.hasDetail === true` 分支），但**行本身没有任何视觉标记说它被截过**（只有点开才知道）。
 
 **P1-2 `team-detail` / `team-questions` 在无活体会话上最坏读 60 秒前的数据**
 
@@ -412,7 +496,7 @@ source 键 = kind, form, senderSessionId
 
 **P2-3 角标进指纹是「约定」而非「结构保证」**
 
-- 依据：`wsFingerprint`（`lib/client.js:7295-7441`）手工列了 `n.activity` 等字段；将来加第六种状态时，
+- 依据：`wsFingerprint`（`lib/client.js:7503`）手工列了 `n.activity` 等字段；将来加第六种状态时，
   如果忘了一起加进指纹，角标变化不会触发重画，而且**没有任何闸门会红**。
 
 ---
@@ -442,7 +526,7 @@ source 键 = kind, form, senderSessionId
 
 | # | 改什么 | 改哪 | 验证 |
 |---|---|---|---|
-| 1 | **角标加「N 秒前」** | `lib/client.js` 的 `wsActivityOf`（`:5653`）把 `activitySince` 的相对时间拼进 `text` | 改完角标变成「思考中 · 6s 前」，用户自己就知道它滞后 |
+| ~~1~~ | ~~角标加「N 秒前」~~ | **已被更强的做法取代**：角标现在直连官方 eventSource（§2.6），不再滞后，所以不需要「N 秒前」这种补丁 | —— |
 | 2 | **`agent-message` 进对话白名单** | `lib/graph.js:2087` 的 `CONVO_SOURCE_KINDS` + `:2405-2409` 补一条按 `senderSessionId` 的去重 | 拿有汇报的会话重跑 `extractConversation`，`team` 行数应该 > 0 |
 | 3 | **任务板复用两账缺口标记** | `lib/client.js` 的 `wsTaskBoard`，用已经在读的 `graph.taskRecon.gaps` | 造一条 noEvidence 任务，任务卡应出现琥珀标记 |
 
