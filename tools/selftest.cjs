@@ -4163,8 +4163,8 @@ function functionBodyOf(source, needle) {
     assert.ok(/pwsh/u.test(fg.writtenPaths.toString()) === false, 'writtenPaths 里不许出现 pwsh 的路径解析（它无法可靠解析）');
     // ⑤ cwd 未知时**不许有任何隐式基准**（2026-11-28 第七轮 P2 清理）。
     //    原来是 `resolve(cwd ?? process.cwd(), trimmed)`：cwd 取不到时相对路径会被解析到
-    //    **插件进程目录**（D:\Desktop\插件\dsh-dispatch-agent-team），与队员会话目录
-    //    （D:\Desktop\临时）无关 —— 于是产出一个语义错误的绝对路径再拿去比对，
+    //    **插件进程目录**（<插件目录>），与队员会话目录
+    //    （<会话目录>）无关 —— 于是产出一个语义错误的绝对路径再拿去比对，
     //    等于把「判不了」伪装成「没命中」。同理 findFrozenHit 原来对 target 无条件 resolve()。
     //    现在：相对路径只在 cwd 已知时绝对化，否则原样保留、只走不依赖 cwd 的尾段比对。
     // ⚠️ 只认**真的代码行**：注释里解释这段历史是允许的（那正是回归说明），
@@ -5111,7 +5111,7 @@ function functionBodyOf(source, needle) {
   });
 
   await check('决策台账：显式 DSH_HOME 优先（否则跑测试会在用户真实目录留台账）', () => {
-    // 现场：2026-12-04 的探针把 DSH_HOME 设成临时目录，台账却写进了 C:\Users\ZWS\.dsh\。
+    // 现场：2026-12-04 的探针把 DSH_HOME 设成临时目录，台账却写进了真实的 ~/.dsh/。
     // 根因是 locateDshHome 的「<candidate>/profiles 存在」启发式排在显式环境变量之前生效。
     // 对配置文件那条路径是既有行为（不动），但台账是旁路观测，必须尊重显式说的位置。
     const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
@@ -5312,7 +5312,7 @@ function functionBodyOf(source, needle) {
     // 真机事实（session-0c11603e 第七轮，builder-5 与我共同确认）：
     // 只判 cwd 非空就往下拼，于是 cwd: '.probe-tmp/round7'（相对）拼出的 target 仍是相对路径
     // → existsSync 按**进程 cwd** 解析 → 又踩回「拿进程 cwd 当基准」的老坑。
-    // 实测同一个输入：在 D:\Desktop\临时 下 exists、在插件目录下 missing。
+    // 实测同一个输入：在 <会话目录> 下 exists、在插件目录下 missing。
     // 相对 cwd 与「没给 cwd」在可信度上完全等价：都定不了基准。
     const v = handoffTools.validateHandoff({
       summary: 's', claims: ['c'],

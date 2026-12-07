@@ -372,7 +372,7 @@ if (status === 'completed' && evidence.length === 0) {   // :466
 
 | 侧 | 解析路径 | `dsh-tools` 版本 |
 |---|---|---|
-| 集成测试 import 到的 | `node_modules` → junction → `C:\Users\ZWS\.dsh\profiles\node_modules` | **0.2.0-rc.2** |
+| 集成测试 import 到的 | `node_modules` → junction → `<DSH_HOME>\profiles\node_modules` | **0.2.0-rc.2** |
 | 桌面端实际运行的 | `app.asar` 内 `dsh/node_modules/@deepseek-ai/dsh-tools` | **0.2.2-rc.5** |
 
 （asar 侧 `dsh-scope` / `dsh-agent-loop` / `dsh-skill` 同为 `0.2.2-rc.5`。）

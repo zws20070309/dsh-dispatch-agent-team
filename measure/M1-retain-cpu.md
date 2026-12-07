@@ -8,7 +8,7 @@
 ## 0. 复跑命令
 
 ```
-cd D:\Desktop\插件\dsh-dispatch-agent-team
+cd <插件目录>
 node .probe-tmp/m1-retain-cpu.cjs          # 约 40 s（全库解压） + 约 20 s（基准）
 node .probe-tmp/m1-report.cjs              # 从 m1-result.json 重出上面这些表
 ```

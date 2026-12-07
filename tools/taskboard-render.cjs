@@ -17,7 +17,7 @@
  *      再补 projectTaskView 会算的 ready / writeScopeWarnings 两个派生字段。
  *
  *   node tools/taskboard-render.cjs                      # 默认用 session-89e330f4…
- *   node tools/taskboard-render.cjs --session <id>       # 换一个会话
+ *   node tools/taskboard-render.cjs --session <id>       # 指定会话（默认自动挑最近一份含 team/task 的）
  *
  * 退出码：0 = 全通过；1 = 有断言失败；2 = 环境不满足（会话日志不存在 / 源码结构变了）。
  *
@@ -29,30 +29,80 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 
 const ZSTD = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-const SESSION = (() => {
+/**
+ * 目标会话：给了 `--session` 就用它，否则**自动挑一份最近写入、且真的含 team/task 事件的**。
+ *
+ * ── 为什么不写死一个会话 id（2026-12-07 脱敏轮）────────────────────────────────
+ * 这一版之前这里硬编码了一个真实会话 id 当默认值。两宗罪：
+ *   ① 那是本机隐私（会话 id 能反查到会话目录，里面的用量属于使用画像），开源不该带；
+ *   ② 对它自己的机器之外任何人都是**必然失败**——换台机器跑就「找不到会话日志」。
+ * 自动挑选把这两个问题一起解决：既不泄漏，也在任何装过本插件的机器上都能跑。
+ * 代价是「挑到的会话可能没有 team/task」，所以挑选时**真的去读一遍**再决定（见 pickSession）。
+ */
+const SESSION_ARG = (() => {
   const at = process.argv.indexOf('--session');
-  return at >= 0 && at + 1 < process.argv.length ? process.argv[at + 1] : 'session-89e330f4-8694-447b-8926-433853d22355';
+  return at >= 0 && at + 1 < process.argv.length ? process.argv[at + 1] : '';
 })();
-const LOG = (() => {
-  // 会话目录名随工作目录变（cwd 的 slug），所以按**文件名**递归找，不写死 slug。
-  const base = path.join(process.env.DSH_HOME && process.env.DSH_HOME.trim() !== '' ? process.env.DSH_HOME : path.join(os.homedir(), '.dsh'), 'sessions');
-  const hit = (function walk(dir) {
+const SESSIONS_ROOT = path.join(
+  process.env.DSH_HOME && process.env.DSH_HOME.trim() !== '' ? process.env.DSH_HOME : path.join(os.homedir(), '.dsh'),
+  'sessions',
+);
+
+/** 递归列出所有会话日志（含所在目录名 = 会话 id）。永不抛错。 */
+function listSessionLogs() {
+  const out = [];
+  const walk = (dir) => {
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return undefined; }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (e.isDirectory()) {
-        if (e.name === SESSION) {
-          const log = path.join(dir, e.name, 'session.v4.jsonl.zstd');
-          if (fs.existsSync(log)) return log;
+      if (!e.isDirectory()) continue;
+      const log = path.join(dir, e.name, 'session.v4.jsonl.zstd');
+      try {
+        if (fs.existsSync(log)) {
+          out.push({ id: e.name, log, mtime: fs.statSync(log).mtimeMs });
         }
-        const found = walk(path.join(dir, e.name));
-        if (found !== undefined) return found;
-      }
+      } catch { /* 瞬间消失的文件不算 */ }
+      walk(path.join(dir, e.name));
     }
-    return undefined;
-  })(base);
-  return hit;
+  };
+  walk(SESSIONS_ROOT);
+  return out;
+}
+
+/** 这份日志里有没有 team/task 事件（只看前面若干帧，够判断就行）。 */
+function hasTeamTask(log) {
+  let buf;
+  try { buf = fs.readFileSync(log); } catch { return false; }
+  const offs = [];
+  let i = 0;
+  while (true) { const p = buf.indexOf(ZSTD, i); if (p < 0) break; offs.push(p); i = p + 1; }
+  if (offs.length === 0) return false;
+  offs.push(buf.length);
+  const limit = Math.min(offs.length - 1, 60);
+  for (let k = 0; k < limit; k += 1) {
+    try {
+      const d = zlib.zstdDecompressSync(buf.subarray(offs[k], offs[k + 1])).toString('utf8');
+      if (d.includes('"team/task"')) return true;
+    } catch { /* 尾帧或坏帧 */ }
+  }
+  return false;
+}
+
+const PICKED = (() => {
+  const all = listSessionLogs();
+  if (SESSION_ARG !== '') {
+    const hit = all.find((s) => s.id === SESSION_ARG);
+    return { session: SESSION_ARG, log: hit === undefined ? undefined : hit.log, reason: '' };
+  }
+  // 最近的先试：倒序按 mtime，第一个真的含 team/task 的就是它。
+  const byNewest = all.slice().sort((a, b) => b.mtime - a.mtime);
+  for (const cand of byNewest) {
+    if (hasTeamTask(cand.log)) return { session: cand.id, log: cand.log, reason: 'auto-picked' };
+  }
+  return { session: '', log: undefined, reason: all.length === 0 ? 'no-sessions' : 'no-team-task' };
 })();
+const SESSION = PICKED.session;
+const LOG = PICKED.log;
 const PLUGIN_DIR = path.resolve(__dirname, '..');
 const CLIENT = path.join(PLUGIN_DIR, 'lib', 'client.js');
 
@@ -187,9 +237,17 @@ const factory = new Function('document', 'wsText', 'wsMarkdown', 'wsSkeleton', '
 const wsTaskBoard = factory(document, wsText, wsMarkdown, wsSkeleton, wsOpenDrawer);
 
 if (LOG === undefined || !fs.existsSync(LOG)) {
-  console.error('[taskboard-render] 找不到会话日志（会话 ' + SESSION + '）：'
-    + '这条闸门要真实 team/task 事件才能跑，不是文件缺失的小事。');
-  console.error('  试过：<dsh-home>/sessions/**/' + SESSION + '/session.v4.jsonl.zstd');
+  if (SESSION_ARG !== '') {
+    console.error('[taskboard-render] 你指定的会话 ' + SESSION_ARG + ' 找不到日志：'
+      + '<dsh-home>/sessions/**/' + SESSION_ARG + '/session.v4.jsonl.zstd');
+  } else if (PICKED.reason === 'no-team-task') {
+    console.error('[taskboard-render] 自动挑选失败：本机有会话日志，但没有一份含 team/task 事件。'
+      + '这条闸门要真实任务板数据，空数据跑出来的绿是假绿。');
+    console.error('  先在本机用 /team 跑一次带任务板的会话，或用 --session <id> 指定一个。');
+  } else {
+    console.error('[taskboard-render] 自动挑选失败：' + SESSIONS_ROOT + ' 下没有任何会话日志。');
+    console.error('  先在本机跑一次 DSH 会话，或用 --session <id> 指定，或设 DSH_HOME 指向正确的主目录。');
+  }
   process.exit(2);
 }
 const tasks = readTasks();

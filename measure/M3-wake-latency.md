@@ -14,7 +14,7 @@
 ## 1. 复跑命令
 
 ```
-cd D:\Desktop\插件\dsh-dispatch-agent-team
+cd <插件目录>
 
 node .probe-tmp/m3-wake-latency.cjs --all --recent 200 --repeats 3 --per-bucket 6   # 库存 + 分层基准（约 4 min）
 node .probe-tmp/m3-split.cjs    --repeats 3        # 把 CPU 拆成 inflate / parse / scan

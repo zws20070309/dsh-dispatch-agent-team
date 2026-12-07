@@ -7,7 +7,7 @@ DSH 无法启动：`应用无法启动或已意外停止`，crash log（host）�
 ```
 dsh: fatal load failure: Error: spine: shadow permission action failed; backup refused
   code: 'ESHADOWACCESS'
-  [cause]: Command failed: icacls.exe C:\Users\ZWS\.dsh\compaction-spine /restore ...\access.acl /q
+  [cause]: Command failed: icacls.exe <DSH_HOME>\compaction-spine /restore ...\access.acl /q
   （exit 1300：并非所有被引用的特权或组都分配给呼叫方）
     at tightenShadow (dsh-live-compact/shadow.js:272)
     at SpineCompactionEngine.finishTurn (dsh-live-compact/index.js:478)

@@ -332,7 +332,7 @@ const stateFor = (over = {}) => ({ byName: new Map(), taskOpen: new Set(), notes
 // 而复制本身错了（复制到缩短值）是更严重的一类 —— 所以两条都要断言。
 const sidSrc = extractFn(clientSource, 'function wsSidLabel(id) {');
 const wsSidLabel = new Function(sidSrc + '\nreturn wsSidLabel;')();
-const FULL = 'session-89e330f4-8694-447b-8926-433853d22355';
+const FULL = 'session-01234567-89ab-cdef-0123-456789abcdef';
 const label = wsSidLabel(FULL);
 check('会话 ID 显示串保留 session- 前缀', label.indexOf('session-') === 0, label);
 // 尾巴 8 位必须保留 —— uuid 前几位常常相同，末几位才是区分度。
@@ -378,7 +378,7 @@ check('复位定时器登记在 state 上（关窗要能撤，否则回调改已
 //   ① 复制的是 node.id **原文** —— 复制到缩略串 = 给用户一份残缺 ID；
 //   ② 点击必须 hasStopPropagation —— 卡片 onclick 是开抽屉，不拦会「复制 + 顺手开抽屉」；
 //   ③ 建卡与就地刷新共用同一个构造函数 —— 两处各写一份会「刚建出来能点、刷一轮变死图标」。
-const sidNode = { id: 'session-89e330f4-8694-447b-8926-433853d22355', name: 'builder-a', role: 'teammate' };
+const sidNode = { id: 'session-01234567-89ab-cdef-0123-456789abcdef', name: 'builder-a', role: 'teammate' };
 const scBtn = api.wsSidCopyBtn(sidNode);
 // tagName 按真 DOM 契约是**大写**的（'BUTTON'），替身已补这个契约。
 check('复制图标是 button（可聚焦、可回车触发）', scBtn.tagName === 'BUTTON', scBtn.tagName);
