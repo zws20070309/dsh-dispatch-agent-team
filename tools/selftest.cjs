@@ -2945,8 +2945,11 @@ function functionBodyOf(source, needle) {
       assert.ok(csrc.includes(css), '缺少角标动画样式 ' + css);
     }
     // ⑤ 系统开了「减少动态效果」时三种动画都要收（无障碍）。
-    assert.ok(csrc.includes('@media (prefers-reduced-motion: reduce){.ws-act .dots i,'),
-      '角标动画没有 prefers-reduced-motion 兜底（前庭敏感用户会难受）');
+    // ⚠️ 判据必须带 .dat-ws 前缀（2026-12-07）：那三条 @media 里的规则原来漏了作用域，
+    // 会命中宿主的同名类（`.ws-skel i` / `.ws-act .spin` 这类名字宿主也可能有）。
+    // 断言跟着改成「作用域内」的写法 —— 否则改对了反而变红（这一条就是这么红的）。
+    assert.ok(csrc.includes('@media (prefers-reduced-motion: reduce){.dat-ws .ws-act .dots i,'),
+      '角标动画没有 prefers-reduced-motion 兜底（前庭敏感用户会难受），或兜底规则漏了 .dat-ws 作用域');
   });
 
   await check('会话活动状态：折出来的 activity 必须能被「已经不再活着的会话」抹掉（角标不许撒谎）', async () => {
@@ -3204,6 +3207,38 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('日志重建报告：投递信封带换行时也必须解析出来（2026-12-07 真机事故）', () => {
+    // ── 这条为什么必须有 ────────────────────────────────────────────────────
+    // 事故现场（session-89e330f4，用户截图「9 条任务全标有欠账」）：
+    //   真实投递形状是「信封 + **换行** + 正文」：
+    //     `Agent builder-host sent a message: \n【report_result】builder-host · completed · 任务 task-1`
+    //   而 stripRelayEnvelope 原来写 `[ ]?`（只吃一个空格）⇒ 剥完信封 body 以 `\n` 开头
+    //   ⇒ parseLogReport 的 `^【report_result】` 全部匹配失败 ⇒ logReports 恒空
+    //   ⇒ 对账 0 条证据 ⇒ 8 条任务全标「有欠账」，而那 8 份汇报就躺在聊天框里。
+    // **静默为空**是这类 bug 最贵的地方：不报错、日志干净、界面上只是「就是没有」。
+    const NL = String.fromCharCode(10);
+    for (const envelope of ['Agent builder-host sent a message: ', 'Team message from builder-host:']) {
+      for (const gap of ['', ' ', NL, NL + NL, ' ' + NL]) {
+        const raw = envelope + gap + '【report_result】builder-host · completed · 任务 task-1'
+          + NL + NL + '摘要：宿主半已落地';
+        const relay = graph.stripRelayEnvelopeForTest(raw);
+        assert.equal(relay.name, 'builder-host', '信封发件人必须剥出来（gap=' + JSON.stringify(gap) + '）');
+        assert.ok(relay.body.startsWith('【report_result】'),
+          '剥完信封的正文必须以头行开头（gap=' + JSON.stringify(gap) + '，实际 ' + JSON.stringify(relay.body.slice(0, 30)) + '）');
+        const parsed = graph.parseLogReportForTest(relay.body);
+        assert.ok(parsed !== undefined, '剥完必须解析得出报告（gap=' + JSON.stringify(gap) + '）');
+        assert.equal(parsed.taskId, 'task-1', '任务坐标必须取到');
+      }
+    }
+    // 头行判据本身也要独立成立：即使上游少剥一个换行，parseLogReport 也认第一行非空。
+    const lead = graph.parseLogReportForTest(String.fromCharCode(10, 10) + '【report_result】x · blocked' + NL + '摘要：y');
+    assert.ok(lead !== undefined, 'parseLogReport 必须认「第一行非空」，不能要求正文第 0 字符就是头行');
+    // 但「被引用的报告」仍不许算数（只看第一行这条纪律不能丢）。
+    assert.equal(graph.parseLogReportForTest('我在报告里引用了：' + NL + '【report_result】x · completed'), undefined,
+      '正文中间引用的报告不许被当成一份独立汇报');
+    return true;
+  });
+
   await check('从日志重建报告：parseLogReport 只认第一行头，mergeReportSources 去重且按时间升序', () => {
     // ① 头行解析：格式由 lib/tools.js 的 formatReportParts 产出（逐字），
     //    含 task 坐标与不含坐标两种都要认。
@@ -3367,8 +3402,9 @@ function functionBodyOf(source, needle) {
       '「确认空」的空态文案丢了（骨架不能吞掉 durableNote）');
     // 可达性：role=status + aria-label + prefers-reduced-motion 收动画（标杆同款语义）。
     assert.ok(src.includes("box.setAttribute('role', 'status')"), '骨架缺 role=status（读屏不知道在加载）');
-    assert.ok(/@media \(prefers-reduced-motion: reduce\)\{\.ws-skel i\{animation:none\}\}/.test(src),
-      '骨架动画没有 reduced-motion 退路');
+    // 同一条纪律：兜底规则必须落在 .dat-ws 作用域内（否则关掉的是宿主骨架的动画）。
+    assert.ok(/@media \(prefers-reduced-motion: reduce\)\{\.dat-ws \.ws-skel i\{animation:none\}\}/.test(src),
+      '骨架动画没有 reduced-motion 退路，或退路漏了 .dat-ws 作用域');
     // 双语字典：新键 zh + en 各一份。
     const count = src.split('wsSkelBoard:').length - 1;
     assert.equal(count, 2, `wsSkelBoard 应在 zh/en 两张表各出现一次，实际 ${count} 次`);

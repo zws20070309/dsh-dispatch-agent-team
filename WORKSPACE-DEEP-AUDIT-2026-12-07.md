@@ -65,7 +65,26 @@
 12. **每步输出 sparkline + 任务板按人分组** —— **已做**。
     sparkline 数据来自 'foldEvents' 的 'recentOut'（有界 24 步；重试重写同一步时替换末位而不是再 push）；
     任务板多一个分组口径按钮（按状态 / 按人），两种口径共用同一份判据与卡片。
-13. **加日志重建时自己引入了一个新误报，当场抓到并修**（如实记）。
+13. **「日志重建」第一版其实一条都读不到 —— 因为信封后是换行而不是空格**（2026-12-07 第二次真机，用户截图）。
+    'stripRelayEnvelope' 原来写 '[ ]?'（只吃一个空格），而真实投递形状是「信封 + **换行** + 正文」：
+    'Agent builder-host sent a message: \\n【report_result】builder-host · completed · 任务 task-1'
+    （session-89e330f4 的 seq=461 逐字如此，14 条里 13 条是这个形状）。
+    于是剥完信封 body 以换行开头 ⇒ 头行判据 '^【report_result】' **全部失败** ⇒ logReports 恒空
+    ⇒ 对账 0 条证据 ⇒ 9 条任务里 8 条全标「有欠账」，而那 8 份汇报就躺在聊天框里。
+    **这条的代价在于它是静默的**：不报错、日志干净、界面上只是「就是没有」。
+    修法两道：① 信封后吃 '[\\s]*'（不只是空格）；② 头行判据改成「第一行非空」，
+    不再与上游剥信封的严格程度耦合。两道各自独立，任一单独退回都会被新闸门抓住（变异实测 3/3 杀掉）。
+
+14. **三条 @media 兜底规则漏了 .dat-ws 作用域，会命中宿主的同名类**（2026-12-07 第三次真机）。
+    '.ws-node.ws-enter' / '.ws-act .dots i, .ws-act .pulse::after, .ws-act .spin' / '.ws-skel i' ——
+    这三条写在 '@media (prefers-reduced-motion: reduce){…}' 里，**没有 .dat- 前缀**。
+    后果不是「我们自己的样式难看」，而是：系统开了「减少动态效果」时，**宿主界面里同名的类**
+    （'.ws-skel i'、'.ws-act .spin' 这类名字宿主也完全可能有）的动画会被我们一并关掉。
+    **为什么闸门一直没红**：client-smoke-test 那条作用域闸门为了避开 @keyframes 里的 0%/to/from，
+    把 at-rule **整块剥掉**再查 —— 顺带把 @media 里的真选择器一起放过了。这是闸门盲区，不是漏写。
+    修法：闸门单独把 @media 块抠出来再查一遍（@keyframes 仍跳过），并加 3 条变异验证它会红。
+
+15. **「delivered」把 undefined 压成 false，虚构出「未投递」**（第三批自查抓到）。
     'reconcileTasks' 里原来写 'delivered: last.delivered === true'，把 undefined 压成 false。
     账本条目在「刚落到账、还没投完」时 delivered 本来就是 undefined；而日志重建的条目
     **恒为 undefined**（投递结果只有插件自己知道）。于是每一份日志重建的报告都被画成

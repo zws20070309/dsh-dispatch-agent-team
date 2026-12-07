@@ -297,6 +297,36 @@ async function main() {
       if (leaked.length > 0) {
         return `这些选择器没有 .dat- 前缀：${leaked.slice(0, 5).join(' | ')}`;
       }
+      // ── @media / @supports 里的选择器**也必须**带作用域（2026-12-07 补的盲区）──
+      // 上面那段「先把 at-rule 整块剥掉」是为了避免 @keyframes 里的 0%/to/from 被当选择器，
+      // 但它**顺带把 @media 里的真选择器也一起放过了** —— 于是四条无前缀的规则长期潜伏：
+      //   `@media (prefers-reduced-motion: reduce){.ws-node.ws-enter{animation:none}}`、
+      //   `.ws-act .dots i, .ws-act .pulse::after, .ws-act .spin`、`.ws-skel i`。
+      // 它们的实际后果不是「样式难看」而是**命中了宿主的同名类**：
+      // 只要宿主界面里也有 `.ws-skel i` / `.ws-act .spin` 这类元素，它们的动画就会被我们关掉。
+      // 所以这里单独把 @media 块**抠出来**再查一遍选择器（@keyframes 仍然跳过：里面没有选择器）。
+      const mediaBlocks = [...plain.matchAll(/@media[^{]*\{((?:[^{}]|\{[^{}]*\})*)\}/gu)].map((m) => m[1]);
+      const mediaSels = [];
+      for (const block of mediaBlocks) {
+        for (const m of block.matchAll(/([^{}]+)\{[^{}]*\}/gu)) {
+          for (const one of m[1].split(',')) {
+            const sel = one.trim();
+            if (sel === '' || /^(\d+%|to|from)$/iu.test(sel)) continue;
+            mediaSels.push(sel);
+          }
+        }
+      }
+      if (mediaBlocks.length > 0 && mediaSels.length === 0) {
+        return '@media 块里一个选择器都没抽到（判据漂了？）';
+      }
+      const mediaLeaked = mediaSels.filter((sel) => {
+        if (/^body\[[^\]]*\][\s>]+[.\[#:]/u.test(sel)) return !/\.dat-[A-Za-z0-9_-]/u.test(sel);
+        const first = sel.split(/[\s>+~]/u)[0].trim();
+        return !/^\.dat-[A-Za-z0-9_-]/u.test(first);
+      });
+      if (mediaLeaked.length > 0) {
+        return `@media 这些选择器没有 .dat- 前缀（会命中宿主的同名类）：${mediaLeaked.slice(0, 5).join(' | ')}`;
+      }
       return true;
     });
   }
