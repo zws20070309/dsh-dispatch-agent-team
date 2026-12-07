@@ -92,6 +92,36 @@
     并补了断言把两头都钉住。**这与缓存命中率那条（'cacheReported'）是同一个错误的第二个现场**：
     「没有测量 ≠ 测到 0」，这里是「不知道 ≠ 没投递」。
 
+### 0.3b 「更多操作」按钮与「自定义注入提示词设置界面」不属本插件（取证记录）
+
+用户在 2026-12-07 20:27 的截图里报了「更多操作按钮点了没反应」，同屏的标题是
+「自定义注入提示词设置界面」。**这两者都不属于本插件**，逐条取证：
+
+| 判据 | 结果 |
+|---|---|
+| 本插件源码 'lib/*.js' 里搜 '更多操作' / '自定义注入' | **0 命中** |
+| 装机副本 '~/.dsh/plugins/dsh-dispatch-agent-team/lib/*.js' 同上 | **0 命中** |
+| 全机源码（'D:\\Desktop\\插件' + 'D:\\Desktop' + '~/.dsh/plugins'，限深 3、跳过 node_modules，扫 3,539 个文件） | '自定义注入提示词' 只出现在 **'D:\\Desktop\\插件\\_tmp\\oc-plan-v1.3.md'**（一份计划文档） |
+| 官方 'app.asar'（21,722 个条目）里搜同两串 | '更多操作' 命中 6 个官方 bundle（其中 'conversation/lib/client.js' 的键是 'header.more'，由 'renderFactorySlot(\'contextMenu.button\', …)' 渲染）；'自定义注入' **0 命中** |
+| 该标题的归属 | **超频模式 v1.3**（'~/.dsh/plugins/dsh-overclock-mode'），它的设置页 id 是 'overclock'、槽位 'settings.section'、order 60（'client.js:1704-1723' 逐字） |
+
+**本插件有没有可能在会话页抢走那颗按钮的点击**（三条判据，都是代码事实）：
+
+1. 全局监听只有五个，且**没有** click/pointerdown 级别的代理：
+   'window' 的 'pointermove' / 'pointerup' / 'pointercancel'（三个都在 resizer 的 pointerdown 回调里现绑、up 时解绑，
+   见 'lib/client.js:10145-10172'）、'document' 的 'keydown'（工作区快捷键）、'window' 的 'resize'。
+2. 唯一可能遮挡点击的是覆盖层 'root'（'z-index:9000' 的 position:fixed 全屏层），而它**只在**
+   'openWorkspace' 里 'document.body.appendChild(root)'（:10175）、**只在** 'closeWorkspace' 里 'ws.root.remove()'（:10433）。
+   截图里是会话页面、工作区没开 —— 覆盖层根本没挂。
+3. 样式侧：'client-smoke-test' 有一条常驻闸门核「CSS 常量里的选择器都带 .dat- 前缀」；
+   本次顺手补了它在 '@media' 上的盲区（见 §0.3 第 14 条），补完之后 385 个选择器里
+   **只剩 2 个例外**，两个都是合法的：'body[data-ds-dark-theme] .dat-ws'（宿主主题锚点，最终仍命中我们的容器）
+   与一处注释切分产生的假阳性。**没有任何裸类选择器能命中宿主界面。**
+
+所以「更多操作点了没反应」要去**超频模式 v1.3**（或那颗按钮对应的 'contextMenu.button' 工厂注册方）那边查，
+不在本插件的作用域里。本插件这边**没有可改的东西**；这一节留作取证，免得下次再从头查一遍。
+（如果用户希望我在那个工程里修，需要给出那个工程的路径 —— 它不在当前工作区内。）
+
 ### 0.4 一句话
 
 工作区的**数据链是对的**（活体增量折叠 + 持久兜底 + 官方 eventSource 推送），
