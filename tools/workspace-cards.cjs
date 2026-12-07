@@ -232,7 +232,10 @@ const wsPct = (r) => (Number.isFinite(Number(r)) ? Math.round(Number(r) * 100) :
 const wsMarkdown = (t) => '<md>' + String(t).slice(0, 40) + '</md>';
 const wsSkeleton = (count, label, row) => { const b = createNode('div'); b.className = 'ws-skel' + (row === true ? ' row' : ''); b.textContent = label; return b; };
 const wsOpenDrawer = () => {};
-const wsLiveActivity = () => null;
+// 实时活动的**可控替身**（2026-12-07）：角标里「本步已生成 N 字」只能靠它驱动。
+// 写死 null 的话，那条分支永远走不到 —— 于是「角标不显示字数」这类变异会假绿。
+let liveOverride = null;
+const wsLiveActivity = () => liveOverride;
 const ACTIVITY_KINDS = new Set(['thinking', 'replying', 'tool', 'retry', 'compaction']);
 const wsToolShort = (name) => { const parts = String(name).split('__').filter((p) => p !== ''); return parts.length > 1 ? parts[parts.length - 1] : String(name); };
 const wsActDuration = () => '1s';
@@ -245,9 +248,12 @@ const wsTpsTip = () => 'tps';
 
 // 真实源码：占比条取值、卡片、就地刷新、抽屉角标、任务板、底栏
 const splitSrc = extractFn(clientSource, 'function wsSplitOf(node) {');
+const sparkSrc = extractFn(clientSource, 'function wsSparkOf(node) {');
+const sparkSvgSrc = extractFn(clientSource, 'function wsSparkSvg(spark) {');
 const firstTimeSrc = extractFn(clientSource, 'function wsFirstTimeOf(node) {');
 const actOfSrc = extractFn(clientSource, 'function wsActivityOf(node) {');
 const actChipSrc = extractFn(clientSource, 'function wsActChip(act) {');
+const liveTextKeySrc = extractFn(clientSource, 'function wsLiveTextKeyOf(name) {');
 const drawerActSrc = extractFn(clientSource, 'function wsSyncDrawerAct(host, node) {');
 const stateOfSrc = extractFn(clientSource, 'function wsStateOf(node) {');
 const cardTipSrc = extractFn(clientSource, 'function wsCardTip(node) {');
@@ -262,10 +268,10 @@ const factory = new Function(
   'document', 'wsText', 'wsFmtN', 'wsFmtD', 'wsSvg', 'wsPct', 'wsMarkdown', 'wsSkeleton',
   'wsOpenDrawer', 'wsLiveActivity', 'ACTIVITY_KINDS', 'wsToolShort', 'wsActDuration',
   'wsFormatClock', 'wsCtxTip', 'wsRing', 'wsRoleOf', 'wsTaskTip', 'wsTpsTip',
-  splitSrc + '\n' + firstTimeSrc + '\n' + actOfSrc + '\n' + actChipSrc + '\n' + drawerActSrc + '\n'
-  + stateOfSrc + '\n' + cardTipSrc + '\n' + profClassSrc + '\n' + profTipSrc + '\n'
+  splitSrc + '\n' + sparkSrc + '\n' + sparkSvgSrc + '\n' + firstTimeSrc + '\n' + actOfSrc + '\n' + actChipSrc + '\n' + drawerActSrc + '\n'
+  + liveTextKeySrc + '\n' + stateOfSrc + '\n' + cardTipSrc + '\n' + profClassSrc + '\n' + profTipSrc + '\n'
   + cardSrc + '\n' + updateSrc + '\n' + boardSrc + '\n' + statusSrc + '\n'
-  + 'return { wsSplitOf, wsFirstTimeOf, wsActivityOf, wsActChip, wsSyncDrawerAct, wsStateOf, wsNodeCard, wsUpdateCard, wsTaskBoard, wsStatusbar };',
+  + 'return { wsSplitOf, wsSparkOf, wsSparkSvg, wsFirstTimeOf, wsActivityOf, wsActChip, wsSyncDrawerAct, wsLiveTextKeyOf, wsStateOf, wsNodeCard, wsUpdateCard, wsTaskBoard, wsStatusbar };',
 );
 const api = factory(document, wsText, wsFmtN, wsFmtD, wsSvg, wsPct, wsMarkdown, wsSkeleton,
   wsOpenDrawer, wsLiveActivity, ACTIVITY_KINDS, wsToolShort, wsActDuration,
@@ -340,6 +346,122 @@ api.wsUpdateCard(stateFor(), bare, node({ runtimeMs: 0, toolBusyMs: 0, filesWrot
 check('runtimeMs 归零后占比条被摘掉', walk(bare).every((n) => cls(n) !== 'ws-split'));
 check('文件计数归零后被摘掉', walk(bare).every((n) => cls(n) !== 'fl'));
 
+// ⑦b sparkline（2026-12-07）：三态与判据
+const sparkCard = walk(api.wsNodeCard(stateFor(), node({ recentOut: [100, 400, 200, 800] })))
+const sparkEl = sparkCard.find((n) => cls(n) === 'ws-spark')
+check('建卡画了 sparkline', sparkEl !== undefined)
+// 悬停说明必须写出来（变异实测：删掉建卡分支的 sp.title 后，只断言「画了」会假绿）。
+check('sparkline 建卡时就带悬停说明（含步数与峰值）',
+  sparkEl !== undefined && /4/.test(sparkEl.title) && /800/.test(sparkEl.title), sparkEl?.title)
+check('sparkline 峰值取最大值（800）', sparkEl !== undefined && sparkEl.querySelectorAll('.pk')[0].textContent === '800',
+  sparkEl === undefined ? '没有' : JSON.stringify(sparkEl.querySelectorAll('.pk').map((p) => p.textContent)))
+const sparkSvgEl = sparkEl === undefined ? undefined : sparkEl.querySelectorAll('svg')[0]
+check('sparkline 每步一根柱', sparkSvgEl !== undefined && sparkSvgEl.children.length === 4,
+  sparkSvgEl === undefined ? '没有 svg' : JSON.stringify(sparkSvgEl.children.length))
+check('sparkline 最新那根带 last 类', sparkSvgEl !== undefined
+  && sparkSvgEl.children[3].getAttribute('class') === 'last' && sparkSvgEl.children[2].getAttribute('class') === undefined,
+  sparkSvgEl === undefined ? '没有 svg' : JSON.stringify(sparkSvgEl.children.map((c) => c.getAttribute('class'))))
+// 低于 2 点不画：一个点画不出趋势（与 hasUsage「没测量不画」同一条纪律）。
+check('只有 1 个点时不画 sparkline', walk(api.wsNodeCard(stateFor(), node({ recentOut: [500] }))).every((n) => cls(n) !== 'ws-spark'))
+check('没有 recentOut 字段时不画 sparkline', walk(api.wsNodeCard(stateFor(), node())).every((n) => cls(n) !== 'ws-spark'))
+check('空数组时不画 sparkline', walk(api.wsNodeCard(stateFor(), node({ recentOut: [] }))).every((n) => cls(n) !== 'ws-spark'))
+// 就地刷新：条数变了必须重画（viewBox 与柱子数都变）
+const sparkUp = api.wsNodeCard(stateFor(), node({ recentOut: [100, 200] }))
+api.wsUpdateCard(stateFor(), sparkUp, node({ recentOut: [100, 200, 300, 400, 500] }))
+const sparkUpSvg = walk(sparkUp).find((n) => cls(n) === 'ws-spark')?.querySelectorAll('svg')[0]
+check('就地刷新重画了 sparkline（点数跟上）', sparkUpSvg !== undefined && sparkUpSvg.children.length === 5,
+  sparkUpSvg === undefined ? '没有 svg' : String(sparkUpSvg.children.length))
+// 从无到有 / 从有到无
+const sparkBare = api.wsNodeCard(stateFor(), node())
+check('裸卡先确认没有 sparkline', walk(sparkBare).every((n) => cls(n) !== 'ws-spark'))
+api.wsUpdateCard(stateFor(), sparkBare, node({ recentOut: [10, 20] }))
+check('刷新后 sparkline 冒出来', walk(sparkBare).some((n) => cls(n) === 'ws-spark'))
+api.wsUpdateCard(stateFor(), sparkBare, node({ recentOut: [10] }))
+check('点数掉到 1 时 sparkline 被摘掉', walk(sparkBare).every((n) => cls(n) !== 'ws-spark'))
+
+// ⑦c 三态对账（2026-12-07）：归 Lead 的任务画「不适用」而不是「有欠账」
+const naTaskBase = { id: 'task-1', revision: 2, subject: 'x', description: '', status: 'completed', ownerName: 'builder-a', blockedBy: [], writeScopes: [] }
+const naHost = createNode('div')
+const naState2 = stateFor({ data: { tasks: [{ ...naTaskBase, ownerName: 'lead' }], taskRecon: { gaps: [], notApplicable: [{ kind: 'leadNoReport', taskId: 'task-1' }], evidence: [] } }, notes: [], taskBoard: naHost })
+api.wsTaskBoard(naState2)
+const naAll = walk(naHost)
+check('归 Lead 的完成任务画「不适用」标记', naAll.some((n) => cls(n) === 'na'), JSON.stringify(naAll.map((n) => cls(n)).filter((c) => c !== '')))
+check('「不适用」不画成「有欠账」', naAll.every((n) => cls(n) !== 'gp'))
+// ⚠️ 只断言类名不够：把 na 的文字改成「有欠账」时类名仍是 .na（变异实测存活过）。
+// 用户读的是**字**，所以必须断言那两个字不是欠账的措辞。
+check('「不适用」的措辞不是「有欠账」',
+  naAll.filter((n) => cls(n) === 'na').every((n) => n.textContent !== zh.wsTasksGap),
+  JSON.stringify(naAll.filter((n) => cls(n) === 'na').map((n) => n.textContent)))
+check('「不适用」的措辞就是字典里的 wsTasksNa',
+  naAll.some((n) => cls(n) === 'na' && n.textContent === zh.wsTasksNa), JSON.stringify(naAll.filter((n) => cls(n) === 'na').map((n) => n.textContent)))
+// 换成真缺口时必须是 .gp（对照，防止「两个都画/都不画」这类假绿）
+const gapHost = createNode('div')
+// checked 是服务端这一轮新加的（账本 + 日志都查过），真数据一定带；这里照真实形状造。
+api.wsTaskBoard(stateFor({ data: { tasks: [{ ...naTaskBase }], taskRecon: { gaps: [{ kind: 'noEvidence', taskId: 'task-1', ownerName: 'builder-a', revision: 2, checked: { ledger: true, log: true } }], notApplicable: [], evidence: [] } }, notes: [], taskBoard: gapHost }))
+const gapAll = walk(gapHost)
+check('真缺口仍画「有欠账」', gapAll.some((n) => cls(n) === 'gp'))
+check('真缺口不画「不适用」', gapAll.every((n) => cls(n) !== 'na'))
+// 「查了哪些来源」必须写进悬停说明（2026-12-07）：合并日志来源之后，noEvidence 的含义
+// 从「账本里没有」变成「账本与日志都没有」。压成一句含糊的话，用户无法分辨两者。
+const gapTitle = gapAll.find((n) => cls(n) === 'gp')?.title ?? ''
+check('缺口悬停写明「两边都查过」（gap.checked.log=true）',
+  gapTitle.indexOf(zh.wsReconCheckedBoth) >= 0, JSON.stringify(gapTitle.slice(0, 120)))
+const gapHost2 = createNode('div')
+api.wsTaskBoard(stateFor({ data: { tasks: [{ ...naTaskBase }], taskRecon: { gaps: [{ kind: 'noEvidence', taskId: 'task-1', ownerName: 'builder-a', revision: 2 }], notApplicable: [], evidence: [] } }, notes: [], taskBoard: gapHost2, taskGroupBy: 'owner' }))
+const gapTitle2 = walk(gapHost2).find((n) => cls(n) === 'gp')?.title ?? ''
+// 缺 checked 字段（旧宿主）时按**只查了账本**说 —— 不许假装两边都查过。
+check('旧宿主的缺口不带 checked 时如实说成「内存账本里」',
+  gapTitle2.indexOf(zh.wsReconCheckedLedger) >= 0 && gapTitle2.indexOf(zh.wsReconCheckedBoth) < 0, JSON.stringify(gapTitle2.slice(0, 120)))
+// ⑦d 按人分组（2026-12-07）
+const groupHost = createNode('div')
+const groupTasks = [
+  { ...naTaskBase, id: 'task-1', ownerName: 'builder-a', status: 'in_progress' },
+  { ...naTaskBase, id: 'task-2', ownerName: 'builder-a', status: 'pending' },
+  { ...naTaskBase, id: 'task-3', ownerName: 'verify-x', status: 'completed' },
+]
+const gState = stateFor({ data: { tasks: groupTasks, taskRecon: { gaps: [], notApplicable: [], evidence: [] } }, notes: [], taskBoard: groupHost, taskGroupBy: 'owner' })
+api.wsTaskBoard(gState)
+// ⚠️ 过滤必须用 startsWith('grp') 而不是 === 'grp'：**第一组**的类名是 'grp first'，
+// 用全等会把它整组漏掉 —— 实测症状是「按人分组只出了一组」，看起来像产品只分组了 half。
+// （末尾那行提示文案也带 grp 类，所以下面的断言只认标题形状，不数条数。）
+const grpTexts = walk(groupHost).filter((n) => cls(n).startsWith('grp')).map((n) => n.textContent)
+// ⚠️ 这里第一版写成 `check('标题'\n  && grpTexts.some(...), detail)` —— 换行让 `&&` 与字符串
+// 连成了**第一个实参**，于是 ok 拿到的是 detail 那个**非空字符串**，断言恒真（假绿）。
+// 变异实测发现的：把 byOwner 恒 false 之后这条仍然 PASS。现在改成单行独立判据。
+check('按人分组：两个人各一组，标题带 @名字与条数',
+  grpTexts.some((t) => t.indexOf('@builder-a') >= 0 && /· 2$/.test(t)), JSON.stringify(grpTexts))
+check('按人分组：活多的组排在前面（builder-a 2 条活先于 verify-x 0 条）',
+  grpTexts.findIndex((t) => t.indexOf('@builder-a') >= 0) < grpTexts.findIndex((t) => t.indexOf('@verify-x') >= 0),
+  JSON.stringify(grpTexts))
+// 默认口径仍是按状态（不许「改了开关就默认变」）
+const toneHost = createNode('div')
+api.wsTaskBoard(stateFor({ data: { tasks: groupTasks, taskRecon: { gaps: [], notApplicable: [], evidence: [] } }, notes: [], taskBoard: toneHost }))
+const toneTexts = walk(toneHost).filter((n) => cls(n).startsWith('grp')).map((n) => n.textContent)
+// ⚠️ 判据不能写「grp 里没有 @」：末尾那行提示文案（wsTasksHint）里就有「点 @名字」几个字，
+// 那是说明文字不是分组标题。所以只认**以 @ 开头**的标题（按人分组的标题正是这个形状）。
+check('默认仍按状态分组（没有以 @ 开头的组标题）',
+  toneTexts.every((t) => t.indexOf('@') !== 0), JSON.stringify(toneTexts))
+
+// ⑦e 角标「本步已生成 N 字」与它的重绘键（2026-12-07）
+// 为什么必须单独断言：这两个东西(driver=wsActivityOf / key=wsLiveTextKeyOf)驱动的是
+// **同一个数字**的两条用途——画出来、以及决定要不要重画那一格。任一条坏掉都是静默的：
+// 画不出来只是少几个字；键不含字数则字数会永远停在状态刚变的那一刻。
+liveOverride = { kind: 'replying', since: Date.now() - 2000, chars: 345 };
+const chipAct = api.wsActivityOf(node());
+check('角标在 replying 时带「已生成 N 字」', chipAct !== null && /345/.test(chipAct.text), JSON.stringify(chipAct?.text));
+liveOverride = { kind: 'replying', since: Date.now() - 2000, chars: 3 };
+check('不足 12 字不报（避免一冒头就变的闪烁读数）',
+  api.wsActivityOf(node()) !== null && !/字/.test(api.wsActivityOf(node()).text), JSON.stringify(api.wsActivityOf(node())?.text));
+liveOverride = { kind: 'tool', since: Date.now() - 2000, tool: 'run_code', chars: 900 };
+check('tool 态不报字数（那不是「在生成」）', !/字/.test(api.wsActivityOf(node()).text), JSON.stringify(api.wsActivityOf(node())?.text));
+liveOverride = { kind: 'replying', since: Date.now() - 2000, chars: 100 };
+const k1 = api.wsLiveTextKeyOf('builder-a');
+liveOverride = { kind: 'replying', since: Date.now() - 2000, chars: 250 };
+const k2 = api.wsLiveTextKeyOf('builder-a');
+check('重绘键随字数变化（否则角标数字永远停在状态刚变那一刻）', k1 !== k2 && k1 !== '' && k2 !== '', k1 + ' vs ' + k2);
+liveOverride = null;
+check('没有实时数据时重绘键是空串（不硬造一个值）', api.wsLiveTextKeyOf('builder-a') === '');
+
 // ⑧ 抽屉头部角标：三种情况 + 同源
 const host = createNode('span'); host.className = 'ws-dact';
 api.wsSyncDrawerAct(host, node({ activity: 'tool', activityTool: 'run_code' }));
@@ -395,6 +517,19 @@ api.wsTaskBoard(bstateW);
 const wn2 = walk(boardW).find((n) => cls(n) === 'wn');
 check('任务板：两条告警时计数是 2', wn2 !== undefined && wn2.textContent.indexOf('2') >= 0, wn2?.textContent);
 check('任务板：两账缺口落到任务卡', bAll.some((n) => cls(n) === 'gp'));
+// ── 指纹覆盖（2026-12-07）────────────────────────────────────────────────────
+// 这两个字段变了但 gaps/evidence **条数没变**时，指纹必须也变 —— 否则任务板与悬停
+// 停在旧内容上（那条误报会原地复发）。判据用真实 wsFingerprint 源码跑两遍比字符串。
+const fpSrc = extractFn(clientSource, 'function wsFingerprint(graph) {');
+const fpFactory = new Function('wsLiveFingerprintOf', fpSrc + '\nreturn wsFingerprint;');
+const fp = fpFactory(() => '');
+const fpBase = { nodes: [], edges: [], tasks: [], taskRecon: { gaps: [], evidence: [], notApplicable: [] } };
+const fpNoNa = fp({ ...fpBase });
+const fpWithNa = fp({ ...fpBase, taskRecon: { gaps: [], evidence: [], notApplicable: [{ kind: 'leadNoReport', taskId: 'task-5', revision: 1 }] } });
+check('指纹包含 notApplicable（条数变了就要重绘）', fpNoNa !== fpWithNa, fpNoNa + ' vs ' + fpWithNa);
+const fpLedger = fp({ ...fpBase, taskRecon: { gaps: [], notApplicable: [], evidence: [{ id: 't1', count: 1, last: { source: 'ledger' } }] } });
+const fpLog = fp({ ...fpBase, taskRecon: { gaps: [], notApplicable: [], evidence: [{ id: 't1', count: 1, last: { source: 'log' } }] } });
+check('指纹包含证据来源（账本↔日志重建时悬停要跟着变）', fpLedger !== fpLog, fpLedger + ' vs ' + fpLog);
 check('任务板：报告未投递落到任务卡', bAll.some((n) => cls(n) === 'ud'));
 // ready=false 的 pending 不画
 const board2 = createNode('div');

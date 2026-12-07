@@ -673,7 +673,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3325）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3413）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -1629,7 +1629,7 @@ function functionBodyOf(source, needle) {
     // 背景：脚本第一版只有「前缀是否逐字节相同」的推算模型，我据此在会话里对用户说过「会话日志里
     // 没有 usage 字段，拿不到实测命中率，只能做理论分析」—— 那是**假话**：assistant/message.data.usage
     // 一直带 cacheReadTokens（本机 143 个队员会话 8603 条 assistant/message 全部带 usage、8041 条带
-    // cacheReadTokens），本包 lib/graph.js:305 与 lib/cache.js:240 也一直在读它。
+    // cacheReadTokens），本包 lib/graph.js:342 的 bucketsOf 与 lib/cache.js:240 也一直在读它。
     const audit = require(path.join(PLUGIN_DIR, 'tools', 'cache-prefix-audit.cjs'));
     assert.equal(typeof audit.usageOf, 'function', '脚本不再导出 usageOf：实测口径又变成不可断言的了');
     assert.equal(typeof audit.summarizeSession, 'function', '脚本不再导出 summarizeSession');
@@ -3187,13 +3187,89 @@ function functionBodyOf(source, needle) {
     return true;
   });
 
+  await check('reconcileTasks：归 Lead 的完成任务记「不适用」而不是缺口（report_result 是队员专用工具）', () => {
+    const tasks = [
+      { id: 't1', status: 'completed', ownerName: 'lead', revision: 3 },   // Lead：不适用
+      { id: 't2', status: 'completed', ownerName: 'a', revision: 1 },      // 队员：真缺口
+    ];
+    const out = graph.reconcileTasks(tasks, []);
+    const gaps = new Map(out.gaps.map((g) => [g.taskId, g]));
+    assert.equal(gaps.has('t1'), false, '归 Lead 的任务不许记 noEvidence（它是误报）');
+    assert.ok(gaps.has('t2'), '归队员的无证据完成仍必须记缺口（不许一改就把真问题也放过）');
+    const na = out.notApplicable;
+    assert.equal(na.length, 1, '不适用清单必须带出那一条（不能静默丢弃，用户要能看到为什么）');
+    assert.equal(na[0].taskId, 't1');
+    assert.equal(na[0].kind, 'leadNoReport');
+    // 判据是 ownerName === 'lead' 而不是「有没有报告」：后者在两者之间没法区分。
+    return true;
+  });
+
+  await check('从日志重建报告：parseLogReport 只认第一行头，mergeReportSources 去重且按时间升序', () => {
+    // ① 头行解析：格式由 lib/tools.js 的 formatReportParts 产出（逐字），
+    //    含 task 坐标与不含坐标两种都要认。
+    const withTask = graph.parseLogReportForTest('【report_result】builder-a · completed · 任务 task-7'
+      + String.fromCharCode(10) + String.fromCharCode(10) + '摘要：宿主半已落地');
+    assert.equal(withTask.name, 'builder-a');
+    assert.equal(withTask.status, 'completed');
+    assert.equal(withTask.taskId, 'task-7');
+    assert.ok(withTask.summary.indexOf('宿主半已落地') >= 0, '摘要必须取到（悬停要用）');
+    const noTask = graph.parseLogReportForTest('【report_result】scribe · blocked'
+      + String.fromCharCode(10) + '摘要：x');
+    assert.equal(noTask.taskId, undefined, '没有「任务 xxx」时不许编一个坐标出来');
+    assert.equal(noTask.status, 'blocked');
+    // ② 不是头行 → undefined（不猜）。特别是「正文中间引用了别人的报告」必须不算。
+    assert.equal(graph.parseLogReportForTest('我已经做完了'), undefined);
+    assert.equal(graph.parseLogReportForTest('[取证包] 引用：' + String.fromCharCode(10) + '【report_result】x · completed'), undefined,
+      '被引用的报告不许被当成一份独立汇报（正则必须钉在第一行）');
+    // ③ 合并：账本优先、同一 (taskId,name,status) 不重复计数、结果按时间升序。
+    // ⚠️ 输入必须让「账本那条更晚、日志那条更早」：否则**不排序**也能得到正确顺序，
+    // 变异实测（删掉 merged.sort）曾存活过。
+    const ledger = [{ at: '2026-12-07T05:00:00Z', name: 'a', taskId: 't1', status: 'completed', delivered: true }];
+    const logs = [
+      { at: '2026-12-07T03:00:00Z', source: 'log', name: 'a', taskId: 't1', status: 'completed' },
+      { at: '2026-12-07T01:00:00Z', source: 'log', name: 'b', taskId: 't2', status: 'completed' },
+    ];
+    const merged = graph.mergeReportSources(ledger, logs);
+    assert.equal(merged.length, 2, '同一条汇报在账本与日志里都有时只算一份');
+    assert.equal(merged[0].taskId, 't2', '时间升序：日志里那份 01:00 的必须排最前（不排序就会按输入顺序把账本的排第一）');
+    assert.equal(merged[0].source, 'log', '只在日志里的那份必须补进来（这条就是「账本被重启清空」的修法）');
+    assert.equal(merged[0].delivered, undefined, '日志里没有投递结果，不许写成 false（不知道 ≠ 没投递）');
+    // ④b 对账输出里的 delivered 也必须保持三态（2026-12-07 修）。
+    //    这里原来 `last.delivered === true` 把 undefined 压成 false —— 于是每一份**日志重建**
+    //    的报告都被画成「（未投递到 Lead）」，一个纯属虚构的故障。
+    const reconLog = graph.reconcileTasks(
+      [{ id: 't1', status: 'completed', ownerName: 'a', revision: 1 }],
+      [{ at: '2026-12-07T01:00:00Z', source: 'log', name: 'a', taskId: 't1', status: 'completed' }],
+    );
+    const evLog = reconLog.evidenceById.get('t1');
+    assert.ok(evLog !== undefined, '日志重建的报告必须进 evidence（否则任务会显示无证据）');
+    assert.equal(evLog.last.delivered, undefined, '日志重建的报告 delivered 必须是 undefined（不知道），不是 false');
+    assert.equal(evLog.last.source, 'log', 'source 必须如实标成 log（前端据此写「日志重建」）');
+    // 账本里明确 false 的仍必须是 false（三态的两头都要挡住）
+    const reconLedger = graph.reconcileTasks(
+      [{ id: 't1', status: 'completed', ownerName: 'a', revision: 1 }],
+      [{ at: '2026-12-07T01:00:00Z', source: 'ledger', name: 'a', taskId: 't1', status: 'completed', delivered: false }],
+    );
+    assert.equal(reconLedger.evidenceById.get('t1').last.delivered, false, '账本里 delivered===false 必须原样透出');
+    assert.equal(merged[1].taskId, 't1');
+    assert.equal(merged[1].source, 'ledger', '两处都有时以账本为准（它带 delivered 这个只有插件知道的事实）');
+    // ④ 畸形输入不抛错（挂在轮询路径上）
+    assert.deepEqual(graph.mergeReportSources(undefined, undefined), []);
+    assert.equal(graph.mergeReportSources('x', 42).length, 0);
+    return true;
+  });
+
   await check('两账对账进画布：collectGraph 挂 taskRecon（evidence + gaps + checkedAt）', () => {
     const gsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'graph.js'), 'utf8');
     assert.ok(gsrc.includes('graph.taskRecon = {'), 'collectGraph 没把对账结果挂上画布（看板拿不到欠账清单）');
-    assert.ok(gsrc.includes('reconcileTasks(graph.tasks, reports)'), '对账输入必须是画布上的同一份 tasks（口径分叉=对白账）');
+    assert.ok(gsrc.includes('reconcileTasks(graph.tasks, mergeReportSources('), '对账输入必须是画布上的同一份 tasks（口径分叉=对白账）');
     const rsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'runtime.js'), 'utf8');
     assert.ok(/collectGraph\(\{[\s\S]*?reports: recentReports\(\)\.items,[\s\S]*?\}\);/.test(rsrc),
       'teamGraph 没把插件记录交给 collectGraph（对账永远空转）');
+    // 第二条来源（2026-12-07）：日志重建的汇报必须真的被并进对账输入。
+    // 只断言 reports 传了是不够的 —— 那条路径 mem 空了就产出空账，正是用户截图的现象。
+    assert.ok(gsrc.includes('mergeReportSources(reports, leadStatsForMembers.logReports)'),
+      'collectGraph 没把日志重建的汇报并进对账（账本被重启清空后仍然只能报「无证据」）');
   });
 
   await check('任务悬停浮窗接上两账数据：委托常驻、悬停中随刷新重画、句子全走双语字典', () => {
@@ -3427,6 +3503,17 @@ function functionBodyOf(source, needle) {
     assert.ok(cmds.length >= 1, '文档里一条可跑命令都没有（那就成了一纸空谈）');
     for (const rel of [...new Set(cmds)]) {
       assert.ok(fs.existsSync(path.join(PLUGIN_DIR, rel)), '文档引用了不存在的脚本：' + rel);
+    }
+    // ①b 文档引用的**测量报告**（measure/*.md）同样必须存在（2026-12-07）。
+    // 理由与上一条一样：文档指向不存在的证据文件 = 读者按它去核会直接失败。
+    const measures = [...doc.matchAll(/'(measure\/[\w.-]+\.md)'/g)].map((m) => m[1]);
+    for (const rel of [...new Set(measures)]) {
+      assert.ok(fs.existsSync(path.join(PLUGIN_DIR, rel)), '文档引用了不存在的测量报告：' + rel);
+    }
+    // ①c 文档点名的真浏览器脚本也必须存在（探针脚本被改名/删掉时这条会红）。
+    const probes = [...doc.matchAll(/node (\.probe-tmp\/[\w.-]+\.cjs)/g)].map((m) => m[1]);
+    for (const rel of [...new Set(probes)]) {
+      assert.ok(fs.existsSync(path.join(PLUGIN_DIR, rel)), '文档引用了不存在的探针脚本：' + rel);
     }
     // ② 再核「复现路径没被砍」：主命令 + 至少一条分节。
     assert.ok(/node tools\/workspace-audit\.cjs\s+#\s*四节全跑/u.test(doc),
