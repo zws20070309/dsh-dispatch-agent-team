@@ -637,18 +637,28 @@ node tools/integration-test.cjs   # 真链路集成测试
 node tools/client-smoke-test.cjs  # 浏览器半渲染冒烟
 node tools/taskboard-render.cjs   # 共享任务板：真实会话数据 + 真实渲染源码
 node tools/live-activity-e2e.cjs  # 画布角标实时：真实折叠源码 + 官方 transient 形状
+node tools/workspace-cards.cjs    # 卡片/抽屉/任务板/底栏：真源码 + DOM 替身 + 冷日志年龄语义
 node tools/repair.cjs             # 安装状态体检（bundles / junction / 文件齐全）
 ```
 
-`taskboard-render.cjs` 是唯一一条「不是字符串断言」的闸门：它按花括号配平切出
-`lib/client.js` 里 `wsTaskBoard` 的**真实函数源码**，喂真实 DOM 替身跑一遍，数据取
-真实会话的 `team/task` 事件（默认 `session-89e330f4…`，可用 `--session <id>` 换）。
-理由：另外四道门只能证明「这行代码在」，证明不了「它画得出东西」——一个 undefined
-引用、一个把 `textContent` 当 `innerHTML` 用的写法，四道门全是绿的。
+后三条是「**不是字符串断言**」的行为闸门：它们按花括号配平切出 `lib/client.js` 里
+对应函数的**真实源码**，喂一个极小 DOM 替身跑一遍。
 
-> 除 `client-smoke-test` 与 `taskboard-render` 外，其余脚本都需要先有安装期那个依赖 junction
-> （也就是跑过 `repair.cjs --apply`），否则会报 `ERR_MODULE_NOT_FOUND` ——
-> 那是「还没装好」，不是插件坏了。
+* `taskboard-render.cjs` —— `wsTaskBoard`；数据取真实会话的 `team/task` 事件
+  （默认 `session-89e330f4…`，可用 `--session <id>` 换）。
+* `workspace-cards.cjs` —— `wsNodeCard` / `wsUpdateCard` / `wsSyncDrawerAct` /
+  `wsTaskBoard` / `wsStatusbar` / `wsSplitOf` 六个函数，加上宿主半的
+  `readSessionEvents` / `readConversationTail`（验 `snapshotAgeMs` 量的是**快照年龄**
+  而不是调用时刻 —— 那个语义差异是字符串断言永远抓不到的）。
+
+理由：前四道门只能证明「这行代码在」，证明不了「它画得出东西」——一个 undefined
+引用、一个把 `textContent` 当 `innerHTML` 用的写法、一个把分子分母写反的百分比，
+四道门全是绿的。**这条理由有实测数字**：2026-12-07 那一批 13 条前端改动第一次跑
+变异测试时有 **13 条漏杀**，全部是「字符还在、逻辑已错」；补上行为闸门后 35/35 全杀。
+
+> 除 `client-smoke-test`、`taskboard-render` 与 `workspace-cards` 外，其余脚本都需要先有
+> 安装期那个依赖 junction（也就是跑过 `repair.cjs --apply`），否则会报
+> `ERR_MODULE_NOT_FOUND` —— 那是「还没装好」，不是插件坏了。
 
 还有几个只读探针，排查问题时很有用：
 

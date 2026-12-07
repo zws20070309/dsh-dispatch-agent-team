@@ -1,0 +1,477 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * workspace-cards.cjs —— 卡片 / 抽屉头部 / 任务板 / 底栏的**行为闸门**（2026-12-07）
+ *
+ * 为什么需要它：taskboard-render.cjs 已经证明了「静态字符串断言」的盲区 ——
+ * 一个把 textContent 当 innerHTML 用的写法、一个被 CSS 压成 0 高度的容器，
+ * 四道字符串闸门全绿。这一轮新增的 13 条改动第一次跑变异时**有 13 条漏杀**
+ * （变异后代码里那串字符还在，只是逻辑已经不对了），所以这一批必须有行为闸门。
+ *
+ * 做法与 taskboard-render.cjs 同一条：不抄逻辑，从 lib/client.js 里按花括号配平
+ * 切出**真实函数源码**，连同它依赖的自由变量一起喂给 new Function。
+ *
+ *   node tools/workspace-cards.cjs
+ *
+ * 退出码：0 = 全通过；1 = 有断言失败；2 = 源码结构变了（切不出函数）。
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const PLUGIN_DIR = path.resolve(__dirname, '..');
+const CLIENT = path.join(PLUGIN_DIR, 'lib', 'client.js');
+const clientSource = fs.readFileSync(CLIENT, 'utf8');
+
+// ── 1) 极小 DOM 替身 ────────────────────────────────────────────────────────
+let nextId = 0;
+function createNode(tag) {
+  const node = {
+    tag, id: 'n' + (nextId += 1), children: [], className: '', title: '', type: '',
+    innerHTML: '', listeners: {}, attrs: {}, style: {}, parentNode: null,
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, force) { if (force === true) this._set.add(c); else if (force === false) this._set.delete(c); else if (this._set.has(c)) this._set.delete(c); else this._set.add(c); },
+      contains(c) { return this._set.has(c); },
+    },
+    appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+    insertBefore(child, ref) {
+      const at = ref === null || ref === undefined ? node.children.length : node.children.indexOf(ref);
+      child.parentNode = node;
+      node.children.splice(at < 0 ? node.children.length : at, 0, child);
+      return child;
+    },
+    append(...kids) { for (const k of kids) { k.parentNode = node; node.children.push(k); } },
+    replaceChild(fresh, old) {
+      const at = node.children.indexOf(old);
+      if (at >= 0) { fresh.parentNode = node; node.children[at] = fresh; }
+      return old;
+    },
+    remove() {
+      const p = node.parentNode;
+      if (p !== null && p !== undefined) {
+        const at = p.children.indexOf(node);
+        if (at >= 0) p.children.splice(at, 1);
+        node.parentNode = null;
+      }
+    },
+    addEventListener(name, fn) { (node.listeners[name] = node.listeners[name] || []).push(fn); },
+    setAttribute(k, v) { node.attrs[k] = String(v); },
+    getAttribute(k) { return node.attrs[k]; },
+  };
+  // firstChild / firstElementChild 必须是**惰性**的（children 会变），且空时必须返回
+  // **null**（真 DOM 的契约）—— 写成对象字面量的属性会读到 undefined，而 wsSyncDrawerAct
+  // 用 `existing === null` 判断「角标在不在」，undefined 会让它掉进「就地改」分支再崩。
+  Object.defineProperty(node, 'firstChild', { get() { return node.children[0] ?? null; } });
+  Object.defineProperty(node, 'firstElementChild', { get() { return node.children[0] ?? null; } });
+  let text = '';
+  Object.defineProperty(node, 'textContent', {
+    get() {
+      if (node.children.length === 0) return text;
+      return text + node.children.map((c) => c.textContent).join('');
+    },
+    set(v) { text = String(v); for (const c of node.children) c.parentNode = null; node.children.length = 0; },
+  });
+  // innerHTML 的 setter：真 DOM 会**解析**标记并建子节点。wsNodeCard / wsUpdateCard 用
+  // `el.innerHTML = '<b></b> out'` 这种写法先建骨架、再 querySelector('b') 填值 ——
+  // 替身不解析的话 querySelector 返回 null，真实代码直接崩（那不是代码的错，是替身太薄）。
+  // 这里只解析本闸门用得到的那几种：`<tag attr="v">` 开/闭标签与纯文本。
+  Object.defineProperty(node, 'innerHTML', {
+    get() { return node.children.map((c) => c.outerHTML ?? c.textContent).join(''); },
+    set(v) {
+      for (const c of node.children) c.parentNode = null;
+      node.children.length = 0;
+      text = '';
+      const src = String(v);
+      const stack = [node];
+      const re = /<(\/?)([a-zA-Z0-9]+)([^>]*?)(\/?)>|([^<]+)/g;
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        if (m[5] !== undefined) {
+          const t = createNode('#text'); t.textContent = m[5];
+          stack[stack.length - 1].appendChild(t);
+          continue;
+        }
+        const closing = m[1] === '/';
+        const tag = m[2];
+        const attrText = m[3] ?? '';
+        if (closing) { if (stack.length > 1) stack.pop(); continue; }
+        const child = createNode(tag);
+        const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+        let a;
+        while ((a = attrRe.exec(attrText)) !== null) {
+          if (a[1] === '/') continue;
+          child.setAttribute(a[1], a[2] ?? '');
+          if (a[1] === 'class') child.className = a[2] ?? '';
+        }
+        stack[stack.length - 1].appendChild(child);
+        if (m[4] !== '/') stack.push(child);
+      }
+    },
+  });
+  // querySelector / querySelectorAll：只支持本闸门用到的几种选择器
+  //   '.cls'、'.cls .cls2'、'.a b'、'.a .b c'、'tag.cls'、'.a:nth-child(N) b'
+  const selfMatches = (n, sel) => {
+    if (sel.startsWith('.')) return String(n.className).split(/\s+/).includes(sel.slice(1));
+    const m = /^([a-z0-9]+)\.([A-Za-z0-9_-]+)$/.exec(sel);
+    if (m !== null) return n.tag === m[1] && String(n.className).split(/\s+/).includes(m[2]);
+    return n.tag === sel;
+  };
+  const nthOf = (sel) => {
+    const m = /^(.*):nth-child\((\d+)\)$/.exec(sel);
+    return m === null ? null : { base: m[1], index: Number(m[2]) };
+  };
+  const matchPath = (n, parts) => {
+    // parts 是从外到内的选择器链；n 必须匹配最后一段，且向上能找到整条链
+    if (parts.length === 0) return false;
+    if (!selfMatches(n, parts[parts.length - 1])) return false;
+    let rest = parts.slice(0, -1);
+    let cur = n.parentNode;
+    while (rest.length > 0 && cur !== null && cur !== undefined) {
+      if (selfMatches(cur, rest[rest.length - 1])) rest = rest.slice(0, -1);
+      cur = cur.parentNode;
+    }
+    return rest.length === 0;
+  };
+  node.querySelectorAll = (selector) => {
+    const parts = selector.trim().split(/\s+/);
+    const out = [];
+    const visit = (n) => {
+      for (const c of n.children) {
+        const nth = nthOf(parts[parts.length - 1]);
+        if (nth !== null) {
+          const base = parts.slice(0, -1).concat([nth.base]);
+          if (matchPath(c, base)) {
+            const siblings = n.children.filter((x) => selfMatches(x, nth.base));
+            if (siblings.indexOf(c) === nth.index - 1) out.push(c);
+          }
+        } else if (matchPath(c, parts)) out.push(c);
+        visit(c);
+      }
+    };
+    visit(node);
+    return out;
+  };
+  node.querySelector = (selector) => node.querySelectorAll(selector)[0] ?? null;
+  return node;
+}
+const document = {
+  createElement: createNode,
+  createElementNS: (_ns, tag) => createNode(tag),
+  createTextNode: (text) => { const n = createNode('#text'); n.textContent = String(text); return n; },
+};
+
+// ── 2) 真实字典 ─────────────────────────────────────────────────────────────
+function dictOf(name) {
+  const lines = clientSource.split('\n');
+  const start = lines.findIndex((l) => l.trim().startsWith('const ' + name + ' = {'));
+  if (start < 0) throw new Error('找不到字典 ' + name);
+  let end = start;
+  while (end + 1 < lines.length && lines[end].trim() !== '}') end += 1;
+  const dict = {};
+  for (let i = start + 1; i < end; i += 1) {
+    const line = lines[i];
+    if (!line.startsWith('    ')) continue;
+    const cut = line.indexOf(':');
+    if (cut <= 4) continue;
+    const key = line.slice(4, cut);
+    const raw = line.slice(cut + 1).trim().replace(/,$/, '');
+    const m = /^'((?:\\.|[^'])*)'$/.exec(raw);
+    if (m === null) continue;
+    dict[key] = m[1].replace(/\\n/g, '\n').replace(/\\'/g, "'").replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  }
+  return dict;
+}
+const zh = dictOf('zh');
+const wsText = (key, params) => {
+  const raw = typeof zh[key] === 'string' ? zh[key] : key;
+  if (params === undefined) return raw;
+  return raw.replace(/\{(\w+)\}/g, (m, name) => (params[name] === undefined ? m : String(params[name])));
+};
+
+// ── 3) 切真实函数源码 ───────────────────────────────────────────────────────
+function extractFn(source, signature) {
+  const start = source.indexOf(signature);
+  if (start < 0) throw new Error('找不到 ' + signature);
+  let depth = 0;
+  let i = source.indexOf('{', start);
+  const from = i;
+  for (; i < source.length; i += 1) {
+    const c = source[i];
+    if (c === '{') depth += 1;
+    else if (c === '}') { depth -= 1; if (depth === 0) { i += 1; break; } }
+  }
+  if (depth !== 0) throw new Error('花括号没配平：' + signature);
+  return source.slice(start, i);
+}
+
+const wsFmtN = (n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v === 0) return '0';
+  if (v >= 1e6) return (v / 1e6).toFixed(v >= 1e7 ? 0 : 1) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(v >= 1e4 ? 0 : 1) + 'k';
+  return String(Math.round(v));
+};
+const wsFmtD = (ms) => {
+  const v = Number(ms);
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  const s = Math.round(v / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm' + String(s % 60).padStart(2, '0') + 's';
+  return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm';
+};
+const wsSvg = (tag, attrs) => {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const key of Object.keys(attrs)) node.setAttribute(key, String(attrs[key]));
+  return node;
+};
+const wsPct = (r) => (Number.isFinite(Number(r)) ? Math.round(Number(r) * 100) : 0) + '%';
+const wsMarkdown = (t) => '<md>' + String(t).slice(0, 40) + '</md>';
+const wsSkeleton = (count, label, row) => { const b = createNode('div'); b.className = 'ws-skel' + (row === true ? ' row' : ''); b.textContent = label; return b; };
+const wsOpenDrawer = () => {};
+const wsLiveActivity = () => null;
+const ACTIVITY_KINDS = new Set(['thinking', 'replying', 'tool', 'retry', 'compaction']);
+const wsToolShort = (name) => { const parts = String(name).split('__').filter((p) => p !== ''); return parts.length > 1 ? parts[parts.length - 1] : String(name); };
+const wsActDuration = () => '1s';
+const wsFormatClock = (ms) => { const d = new Date(Number(ms)); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
+const wsCtxTip = () => 'ctx';
+const wsRing = () => { const s = wsSvg('svg', {}); s.className = 'ring'; return s; };
+const wsRoleOf = (node) => (typeof node?.roleId === 'string' ? node.roleId : '');
+const wsTaskTip = () => '';
+const wsTpsTip = () => 'tps';
+
+// 真实源码：占比条取值、卡片、就地刷新、抽屉角标、任务板、底栏
+const splitSrc = extractFn(clientSource, 'function wsSplitOf(node) {');
+const firstTimeSrc = extractFn(clientSource, 'function wsFirstTimeOf(node) {');
+const actOfSrc = extractFn(clientSource, 'function wsActivityOf(node) {');
+const actChipSrc = extractFn(clientSource, 'function wsActChip(act) {');
+const drawerActSrc = extractFn(clientSource, 'function wsSyncDrawerAct(host, node) {');
+const stateOfSrc = extractFn(clientSource, 'function wsStateOf(node) {');
+const cardTipSrc = extractFn(clientSource, 'function wsCardTip(node) {');
+const profClassSrc = extractFn(clientSource, 'function wsProfPresetClass(preset) {');
+const profTipSrc = extractFn(clientSource, 'function wsProfTip(prof) {');
+const cardSrc = extractFn(clientSource, 'function wsNodeCard(state, node) {');
+const updateSrc = extractFn(clientSource, 'function wsUpdateCard(state, el, node) {');
+const boardSrc = extractFn(clientSource, 'function wsTaskBoard(state) {');
+const statusSrc = extractFn(clientSource, 'function wsStatusbar(state) {');
+
+const factory = new Function(
+  'document', 'wsText', 'wsFmtN', 'wsFmtD', 'wsSvg', 'wsPct', 'wsMarkdown', 'wsSkeleton',
+  'wsOpenDrawer', 'wsLiveActivity', 'ACTIVITY_KINDS', 'wsToolShort', 'wsActDuration',
+  'wsFormatClock', 'wsCtxTip', 'wsRing', 'wsRoleOf', 'wsTaskTip', 'wsTpsTip',
+  splitSrc + '\n' + firstTimeSrc + '\n' + actOfSrc + '\n' + actChipSrc + '\n' + drawerActSrc + '\n'
+  + stateOfSrc + '\n' + cardTipSrc + '\n' + profClassSrc + '\n' + profTipSrc + '\n'
+  + cardSrc + '\n' + updateSrc + '\n' + boardSrc + '\n' + statusSrc + '\n'
+  + 'return { wsSplitOf, wsFirstTimeOf, wsActivityOf, wsActChip, wsSyncDrawerAct, wsStateOf, wsNodeCard, wsUpdateCard, wsTaskBoard, wsStatusbar };',
+);
+const api = factory(document, wsText, wsFmtN, wsFmtD, wsSvg, wsPct, wsMarkdown, wsSkeleton,
+  wsOpenDrawer, wsLiveActivity, ACTIVITY_KINDS, wsToolShort, wsActDuration,
+  wsFormatClock, wsCtxTip, wsRing, wsRoleOf, wsTaskTip, wsTpsTip);
+
+// ── 4) 断言 ─────────────────────────────────────────────────────────────────
+let pass = 0;
+const fails = [];
+const check = (name, ok, detail) => { if (ok) pass += 1; else fails.push(name + (detail === undefined ? '' : ' → ' + detail)); };
+const walk = (node, out = []) => { out.push(node); for (const c of node.children) walk(c, out); return out; };
+const cls = (n) => String(n.className);
+const node = (over = {}) => ({
+  id: 'sess-1', name: 'builder-a', role: 'teammate', status: 'running', model: 'gpt', profile: undefined,
+  runtimeMs: 100000, toolBusyMs: 30000, generatingMs: 70000, tps: 12.3, hasUsage: true, cacheReported: true,
+  usage: { outputTokens: 1200, uncachedInputTokens: 300, cacheReadTokens: 900, cacheWriteTokens: 0 },
+  cacheHit: 0.75, contextWindow: 200000, pressureTokens: 50000, todo: { done: 2, running: 1, total: 5 },
+  filesWrote: 7, filesRead: 23, firstTime: 1790000000000, activity: 'thinking', activitySince: 1790000000000,
+  taskTip: { total: 0, rows: [], omitted: 0 }, ...over,
+});
+const stateFor = (over = {}) => ({ byName: new Map(), taskOpen: new Set(), notes: [], taskBoard: createNode('div'), statusEl: createNode('div'), ...over });
+
+// ① wsSplitOf 的「没有测量」判据
+const s1 = api.wsSplitOf({ runtimeMs: 100000, toolBusyMs: 30000 });
+check('wsSplitOf：70/30 → 70%', s1 !== null && s1.genPct === 70 && s1.gen === 70000 && s1.busy === 30000, JSON.stringify(s1));
+check('wsSplitOf：runtimeMs=0 返回 null（没跑过不画 100%）', api.wsSplitOf({ runtimeMs: 0, toolBusyMs: 0 }) === null);
+check('wsSplitOf：runtimeMs 缺失返回 null', api.wsSplitOf({}) === null);
+check('wsSplitOf：busy 大于 total 时夹住（不出现负的生成时长）',
+  api.wsSplitOf({ runtimeMs: 1000, toolBusyMs: 5000 }).gen === 0);
+
+// ② 建卡：占比条 + 文件计数
+const card = api.wsNodeCard(stateFor(), node());
+const cardAll = walk(card);
+const splitEl = cardAll.find((n) => cls(n) === 'ws-split');
+check('建卡画了占比条', splitEl !== undefined);
+check('占比条两段 flex 与真实数值一致',
+  splitEl !== undefined && splitEl.querySelectorAll('.bar i')[0].style.flex === '70000'
+  && splitEl.querySelectorAll('.bar i')[1].style.flex === '30000',
+  splitEl === undefined ? '没有条' : JSON.stringify(splitEl.querySelectorAll('.bar i').map((i) => i.style.flex)));
+check('占比条百分比上墙', splitEl !== undefined && splitEl.querySelectorAll('.pc')[0].textContent === '70%');
+check('占比条整行说明含三个真实数字',
+  splitEl !== undefined && /70%/.test(splitEl.title) && /1m40s/.test(splitEl.title) && /30s/.test(splitEl.title), splitEl?.title);
+const fl = cardAll.find((n) => cls(n) === 'fl');
+check('建卡画了文件计数', fl !== undefined);
+check('文件计数两个数字正确', fl !== undefined && fl.querySelectorAll('b')[0].textContent === '7' && fl.querySelectorAll('b')[1].textContent === '23',
+  fl === undefined ? '没有' : JSON.stringify(fl.querySelectorAll('b').map((b) => b.textContent)));
+
+// ③ 建卡：runtimeMs=0 时不画占比条（没有测量 ≠ 100%）
+const idleCard = walk(api.wsNodeCard(stateFor(), node({ runtimeMs: 0, toolBusyMs: 0, generatingMs: 0 })));
+check('runtimeMs=0 的卡不画占比条', idleCard.every((n) => cls(n) !== 'ws-split'));
+// ④ 建卡：没有文件记录时不画文件计数（不画两个 0）
+const noFileCard = walk(api.wsNodeCard(stateFor(), node({ filesWrote: 0, filesRead: 0 })));
+check('没有文件记录时不画文件计数', noFileCard.every((n) => cls(n) !== 'fl'));
+
+// ⑤ 就地刷新：三种情况
+const upEl = api.wsNodeCard(stateFor(), node());
+api.wsUpdateCard(stateFor(), upEl, node({ runtimeMs: 200000, toolBusyMs: 50000, filesWrote: 9, filesRead: 30 }));
+const upAll = walk(upEl);
+const upSplit = upAll.find((n) => cls(n) === 'ws-split');
+check('就地刷新改了占比条数值（不重建卡片）',
+  upSplit !== undefined && upSplit.querySelectorAll('.bar i')[0].style.flex === '150000'
+  && upSplit.querySelectorAll('.pc')[0].textContent === '75%', JSON.stringify(upSplit?.querySelectorAll('.pc').map((p) => p.textContent)));
+check('就地刷新改了文件计数', upAll.find((n) => cls(n) === 'fl')?.querySelectorAll('b')[0].textContent === '9');
+// ⑥ 从无到有：刷新时冒出占比条与文件计数
+const bare = api.wsNodeCard(stateFor(), node({ runtimeMs: 0, toolBusyMs: 0, filesWrote: 0, filesRead: 0 }));
+check('裸卡（无条无计数）先确认是空的', walk(bare).every((n) => cls(n) !== 'ws-split' && cls(n) !== 'fl'));
+api.wsUpdateCard(stateFor(), bare, node());
+const bareAll = walk(bare);
+check('刷新后占比条冒出来', bareAll.some((n) => cls(n) === 'ws-split'));
+check('刷新后文件计数冒出来', bareAll.some((n) => cls(n) === 'fl'));
+// ⑦ 从有到无：runtimeMs 归零时摘掉
+api.wsUpdateCard(stateFor(), bare, node({ runtimeMs: 0, toolBusyMs: 0, filesWrote: 0, filesRead: 0 }));
+check('runtimeMs 归零后占比条被摘掉', walk(bare).every((n) => cls(n) !== 'ws-split'));
+check('文件计数归零后被摘掉', walk(bare).every((n) => cls(n) !== 'fl'));
+
+// ⑧ 抽屉头部角标：三种情况 + 同源
+const host = createNode('span'); host.className = 'ws-dact';
+api.wsSyncDrawerAct(host, node({ activity: 'tool', activityTool: 'run_code' }));
+check('抽屉角标：tool 态画出来', host.children.length === 1 && cls(host.children[0]) === 'ws-act tool');
+// ⚠️ 插入分支也必须写 title（真浏览器实测抓到：第一版只在就地刷那一支写，
+// 第一次插入后 title 恒为空串，悬停没说明）。
+check('抽屉角标：**插入**时就有悬停说明（不等到下一帧）',
+  host.children[0] !== undefined && String(host.children[0].title).indexOf('run_code') >= 0, host.children[0]?.title);
+check('抽屉角标文字带工具名', host.children[0].querySelectorAll('.tx')[0].textContent.indexOf('run_code') >= 0,
+  host.children[0].querySelectorAll('.tx')[0]?.textContent);
+api.wsSyncDrawerAct(host, node({ activity: 'replying' }));
+check('抽屉角标：换状态就地改类名与文字（不重建）',
+  host.children.length === 1 && cls(host.children[0]) === 'ws-act replying'
+  && host.children[0].querySelectorAll('.tx')[0].textContent === zh.wsActReplying);
+api.wsSyncDrawerAct(host, node({ activity: undefined }));
+check('抽屉角标：没活动时摘掉', host.children.length === 0);
+
+// ⑨ 任务板四枚标记
+const taskBase = {
+  id: 'task-1', revision: 2, subject: 's', description: 'd', status: 'pending',
+  ownerName: 'builder-a', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [],
+};
+const board = createNode('div');
+const bstate = stateFor({ taskBoard: board, byName: new Map([['builder-a', node()]]) });
+bstate.data = {
+  tasks: [
+    { ...taskBase },
+    { ...taskBase, id: 'task-2', status: 'in_progress', ready: false, writeScopeWarnings: ['write scopes overlap with task-1'] },
+    { ...taskBase, id: 'task-3', status: 'completed', ready: false, ownerName: 'builder-a' },
+  ],
+  taskRecon: {
+    gaps: [{ kind: 'noEvidence', taskId: 'task-3', ownerName: 'builder-a', revision: 2 }],
+    evidence: [{ id: 'task-2', count: 1, last: { at: 1790000000000, name: 'builder-a', status: 'completed', delivered: false, summary: 'x' } }],
+  },
+};
+api.wsTaskBoard(bstate);
+const bAll = walk(board);
+check('任务板：pending+ready 画「可开工」', bAll.some((n) => cls(n) === 'rd'));
+const wnEl = bAll.find((n) => cls(n) === 'wn');
+check('任务板：写域撞车画标记', wnEl !== undefined);
+check('任务板：写域撞车的**计数**与真实条数一致（不是只画一枚占位）',
+  wnEl !== undefined && wnEl.textContent.indexOf('1') >= 0, wnEl?.textContent);
+check('任务板：写域撞车的悬停是官方原文',
+  wnEl !== undefined && wnEl.title === 'write scopes overlap with task-1', wnEl?.title);
+// 两条告警时计数必须是 2 —— 只画一枚占位（不读真实条数）会被这一条抓出来。
+const boardW = createNode('div');
+const bstateW = stateFor({ taskBoard: boardW, byName: new Map([['builder-a', node()]]) });
+bstateW.data = {
+  tasks: [{ ...taskBase, id: 'task-w', status: 'in_progress', writeScopeWarnings: ['write scopes overlap with task-1', 'write scopes overlap with task-2'] }],
+  taskRecon: { gaps: [], evidence: [] },
+};
+api.wsTaskBoard(bstateW);
+const wn2 = walk(boardW).find((n) => cls(n) === 'wn');
+check('任务板：两条告警时计数是 2', wn2 !== undefined && wn2.textContent.indexOf('2') >= 0, wn2?.textContent);
+check('任务板：两账缺口落到任务卡', bAll.some((n) => cls(n) === 'gp'));
+check('任务板：报告未投递落到任务卡', bAll.some((n) => cls(n) === 'ud'));
+// ready=false 的 pending 不画
+const board2 = createNode('div');
+const bstate2 = stateFor({ taskBoard: board2, byName: new Map([['builder-a', node()]]) });
+bstate2.data = { tasks: [{ ...taskBase, ready: false }], taskRecon: { gaps: [], evidence: [] } };
+api.wsTaskBoard(bstate2);
+check('任务板：ready=false 的 pending 不画「可开工」', walk(board2).every((n) => cls(n) !== 'rd'));
+// in_progress + ready=true 不画（它已经在做）
+const board3 = createNode('div');
+const bstate3 = stateFor({ taskBoard: board3, byName: new Map([['builder-a', node()]]) });
+bstate3.data = { tasks: [{ ...taskBase, status: 'in_progress', ready: true }], taskRecon: { gaps: [], evidence: [] } };
+api.wsTaskBoard(bstate3);
+check('任务板：in_progress 不画「可开工」（已经在做）', walk(board3).every((n) => cls(n) !== 'rd'));
+
+// ⑩ 底栏全队生成占比
+const sb = createNode('div');
+const sstate = stateFor({ statusEl: sb });
+sstate.data = {
+  nodes: [node({ role: 'lead', name: 'lead' }), node()],
+  edges: [], tasks: [],
+  totals: { runtimeMs: 100000, toolBusyMs: 80000, generatingMs: 20000, hasUsage: true, cacheReported: true, cacheHit: 0.5, totalTokens: 100, outputTokens: 50, avgTps: 10 },
+};
+api.wsStatusbar(sstate);
+const sbText = walk(sb).map((n) => n.textContent).join('|');
+check('底栏画了全队生成占比（20%）', sbText.indexOf('20%') >= 0, sbText.slice(0, 400));
+const sb2 = createNode('div');
+const sstate2 = stateFor({ statusEl: sb2 });
+sstate2.data = {
+  nodes: [node({ role: 'lead', name: 'lead' })], edges: [], tasks: [],
+  totals: { runtimeMs: 0, toolBusyMs: 0, generatingMs: 0, hasUsage: false, avgTps: 0 },
+};
+api.wsStatusbar(sstate2);
+check('底栏：没跑过时占比是 0%（不崩、不 NaN）',
+  walk(sb2).map((n) => n.textContent).join('|').indexOf('NaN') < 0
+  && walk(sb2).map((n) => n.textContent).join('|').indexOf('0%') >= 0);
+
+// ⑪ wsFirstTimeOf
+check('wsFirstTimeOf：给得出 HH:mm', /^\d{2}:\d{2}$/.test(api.wsFirstTimeOf({ firstTime: 1790000000000 })));
+check('wsFirstTimeOf：没有记录给空串', api.wsFirstTimeOf({}) === '' && api.wsFirstTimeOf({ firstTime: 0 }) === '');
+
+// ── 5) 冷日志陈旧度（snapshotAgeMs）—— 行为断言，宿主半 ─────────────────────
+// 为什么必须跑真实模块而不是字符串断言：这条改动第一次跑变异时**两道闸门都绿**
+// （`snapshotAgeMs: 0` 这串字符被删掉后，`/snapshotAgeMs/` 仍在文件别处命中；
+//  `readAt: now` 删掉后，`readAt` 在别处也还有）。只有真跑一遍才知道「年龄」到底量的是
+// **快照读盘时刻**还是「这次调用时刻」—— 后者恒为 0，等于这个字段白加。
+const graphSrc = path.join(PLUGIN_DIR, 'lib', 'graph.js');
+const { pathToFileURL } = require('node:url');
+const stale = (async () => {
+  const graph = await import(pathToFileURL(graphSrc).href);
+  const events = [{ type: 'step/start', seq: 0, time: 1, data: { turn: 1, step: 1 } }];
+  const persistence = {
+    open: async () => ({ read: async () => ({ events }), header: { id: 'x' }, inheritedEventCount: 0, close: async () => {} }),
+  };
+  graph.resetColdLogCacheForTest();
+  const first = await graph.readSessionEvents(persistence, 'stale-probe');
+  check('snapshotAgeMs：首次读盘 ≈ 0', first.snapshotAgeMs >= 0 && first.snapshotAgeMs < 60, String(first.snapshotAgeMs));
+  await new Promise((r) => setTimeout(r, 120));
+  const second = await graph.readSessionEvents(persistence, 'stale-probe');
+  // 命中缓存 ⇒ 第二次调用发生在 120ms 之后，但数据是**第一次**读的那份 ⇒ 年龄必须 > 100。
+  // 如果实现写成「这次调用的时刻 − now」它会是 0 —— 那这个字段就是假的。
+  check('snapshotAgeMs：命中缓存时量的是**快照年龄**（>100ms），不是调用时刻',
+    second.snapshotAgeMs > 100 && second.snapshotAgeMs < 60000, String(second.snapshotAgeMs));
+  const live = await graph.readConversationTail('stale-probe', { seq: events.length, eventAt: (i) => events[i] }, undefined, 10);
+  check('snapshotAgeMs：活体路径恒 0（字段形状统一，调用方不用判有没有这个键）', live.snapshotAgeMs === 0, String(live.snapshotAgeMs));
+  const cold = await graph.readConversationTail('stale-probe', undefined, persistence, 10);
+  check('snapshotAgeMs：兜底路径走缓存 ⇒ 年龄 > 100ms', cold.snapshotAgeMs > 100, String(cold.snapshotAgeMs));
+  const none = await graph.readConversationTail('stale-probe', undefined, undefined, 10);
+  check('snapshotAgeMs：连 persistence 都没有时也给 0（不抛、形状统一）', none.snapshotAgeMs === 0, String(none.snapshotAgeMs));
+})();
+
+stale.then(() => {
+  console.log('断言 ' + pass + '/' + (pass + fails.length) + ' 通过');
+  if (fails.length > 0) {
+    for (const f of fails) console.log('  - ' + f);
+    process.exit(1);
+  }
+}, (error) => {
+  console.error('[workspace-cards] 冷日志那组断言崩了：', error);
+  process.exit(2);
+});

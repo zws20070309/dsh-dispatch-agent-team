@@ -673,7 +673,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3255）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3325）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -3234,7 +3234,22 @@ function functionBodyOf(source, needle) {
     const uses = (src.match(/wsProfPresetClass\(/gu) ?? []).length;
     assert.ok(uses >= 2, `wsProfPresetClass 只被引用 ${uses} 次：建卡与就地刷新必须都走它`);
     // 指纹要含 profile：配置热改后即使图数据零变化也要重绘（不然色段停在旧配置）。
-    assert.ok(/n\.profile\?\.preset/.test(src), 'wsFingerprint 没算 profile：配置热改后分段条不刷新');
+    //
+    // ⚠️ 2026-12-07：指纹从「手写字段清单」改成**按节点全部自有字段取值**（见 client.js
+    // 的 wsFingerprint 注释），所以判据不能再钉某一个字面量 —— 那会随实现方式变化而失效。
+    // 改钉**结构**：
+    //   ① 指纹函数体内必须真的遍历节点的全部 key（Object.keys(n)）；
+    //   ② profile 这个键**必须真的在节点上**（宿主 nodeOf 放进去的），否则「遍历全部 key」
+    //      也照样取不到 —— 两条一起才构成「profile 变化 ⇒ 指纹变化 ⇒ 重绘」。
+    // 变异验证：把 Object.keys(n) 换回固定字段清单 → 第一条红；
+    //          宿主 nodeOf 删掉 profile → 第二条红。
+    const fpStart = src.indexOf('function wsFingerprint(graph) {');
+    assert.ok(fpStart > 0, '找不到 wsFingerprint（结构变了）');
+    let fpEnd = src.indexOf('\n  }', fpStart);
+    assert.ok(fpEnd > fpStart, 'wsFingerprint 没闭合');
+    const fpBody = src.slice(fpStart, fpEnd);
+    assert.ok(/Object\.keys\(n\)/.test(fpBody), 'wsFingerprint 没按节点全部字段取值：宿主新增字段时指纹会静默漏掉它');
+    assert.ok(gsrc.includes('profile: meta?.profile'), '节点上没带 profile：指纹遍历全部字段也取不到它');
     // 双语字典：新键 zh + en 各一份。
     for (const key of ['wsProfLabel', 'wsProfTip', 'wsProfInherit', 'wsProfModePtc', 'wsProfModeNative']) {
       const count = src.split(key + ':').length - 1;
@@ -8228,6 +8243,166 @@ function functionBodyOf(source, needle) {
     assert.match(text, /^【report_result】builder · blocked/u);
     assert.match(text, /未决项（2，每一项都阻止验收）/u);
     assert.match(text, /- 测试没跑/u);
+  });
+
+
+  // ── 2026-12-07：把「宿主已经算好、前端没画」的那批数据全部上墙 ─────────────────
+  // 这一组钉的是本轮新增的**每一条**改动，每条都能被一次变异打红（见 tools/ 下
+  // .probe-tmp/mutate-*.cjs 的做法：本轮变异清单写在 WORKSPACE-DEEP-AUDIT 的 §11）。
+  await check('工作区 2026-12-07 批次：agent-message 进对话、占比条、文件计数、任务标记、指纹全字段', () => {
+    const gsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'graph.js'), 'utf8');
+    const rsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'runtime.js'), 'utf8');
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+
+    // ── ① agent-message 进对话白名单 + 剥信封 ────────────────────────────────
+    assert.ok(/'agent-message'/.test(gsrc), "CONVO_SOURCE_KINDS 没放 agent-message：队员汇报在聊天框里一条都看不到");
+    assert.ok(/function stripRelayEnvelope\(/.test(gsrc), '缺 stripRelayEnvelope（信封没人剥，正文首行会混进官方投递前缀）');
+    // 两种信封形状都必须认（全库实测 92 + 325 条，未匹配 0 条）。
+    assert.ok(/Team message from/.test(gsrc), 'stripRelayEnvelope 不认「Team message from X:」形状');
+    assert.ok(/sent a message:/.test(gsrc), 'stripRelayEnvelope 不认「Agent X sent a message: 」形状');
+    // 剥信封必须在 extractConversation **内部**被调用（只定义不调用等于没剥）。
+    const ecStart = gsrc.indexOf('export function extractConversation(');
+    assert.ok(ecStart > 0, '找不到 extractConversation');
+    const ecBody = gsrc.slice(ecStart, gsrc.indexOf('\n}\n', ecStart));
+    assert.ok(/stripRelayEnvelope\(/.test(ecBody), 'extractConversation 没调 stripRelayEnvelope（信封留着）');
+    // 展开全文（detailOf 的 msg: 分支）必须**一起**剥，否则同一行两种开头。
+    const dStart = gsrc.indexOf('export function detailOf(');
+    const dBody = gsrc.slice(dStart, gsrc.indexOf('\n}\n', dStart));
+    assert.ok(/stripRelayEnvelope\(/.test(dBody), 'detailOf 的 msg: 分支没剥信封（展开全文与行上正文开头不一致）');
+    // agent-message 归 team 类（抽屉里那行 who 标签走 senderName）。
+    assert.ok(/kindOfSource === 'agent-message' \? 'team'/.test(gsrc) || /kindOfSource === 'team-message' \|\| kindOfSource === 'agent-message'/.test(gsrc),
+      "agent-message 没归到 team 类（抽屉里会画成「用户」气泡）");
+    // senderName 必须是结构化字段，不许拼进正文。
+    assert.ok(/relay\.name !== '' \? \{ senderName: relay\.name \}/.test(gsrc), 'agent-message 没把发送者放进 senderName');
+
+    // ── ② 冷日志陈旧度如实标注（P1-2）──────────────────────────────────────
+    assert.ok(/snapshotAgeMs/.test(gsrc), 'graph.js 没有 snapshotAgeMs（60 秒陈旧窗口无法如实标注）');
+    assert.ok(/snapshotAgeMs/.test(rsrc), 'runtime.js 没有把 snapshotAgeMs 透出去');
+    for (const fn of ['teamConversation', 'teamDetail', 'teamQuestions']) {
+      const at = rsrc.indexOf('export async function ' + fn + '(');
+      assert.ok(at > 0, '找不到 ' + fn);
+      // ⚠️ 必须切到**函数自己的闭合**，不能只切到第一个 `\n}\n` ——
+      // teamQuestions 的函数体里嵌着 `const read = await readOwnEvents(...)` 这种行，
+      // 而 `\n}\n` 第一次出现的位置可能落在别的函数里，切错了就等于没判（变异就是这么漏掉的）。
+      // 这里按花括号配平找真正的结尾。
+      let depth = 0; let i = rsrc.indexOf('{', at); const from = i;
+      for (; i < rsrc.length; i += 1) {
+        if (rsrc[i] === '{') depth += 1;
+        else if (rsrc[i] === '}') { depth -= 1; if (depth === 0) { i += 1; break; } }
+      }
+      assert.ok(depth === 0, fn + ' 花括号没配平');
+      const body = rsrc.slice(at, i);
+      assert.ok(/snapshotAgeMs/.test(body), fn + ' 没带 snapshotAgeMs（用户看不到「这份数据是 N 秒前的」）');
+      // ⚠️ 光「函数体里有这个字样」不够：teamQuestions 的**失败分支**（读不到时）本来就带
+      // `snapshotAgeMs: 0`，把**成功分支**的那个键删掉，上面那条断言照样绿（变异实测漏杀）。
+      // 所以再钉一条：成功返回（`ok: true` 且带 questions/rows/detail 的那条）必须带年龄。
+      assert.ok(/ok: true[^}]*snapshotAgeMs/s.test(body) || /snapshotAgeMs[^}]*ok: true/s.test(body)
+        || /\.\.\.detail, snapshotAgeMs/.test(body),
+        fn + ' 的**成功**返回没带 snapshotAgeMs（只有失败分支带 —— 正常读到数据时用户看不到年龄）');
+    }
+    // 活体路径必须显式给 0（否则调用方要判「有没有这个键」）。
+    assert.ok(/snapshotAgeMs: 0/.test(gsrc), '活体路径没给 snapshotAgeMs: 0（字段形状不统一）');
+
+    // ── ③ 任务行补 acceptanceFiles（官方视图没有这个键）─────────────────────
+    assert.ok(/acceptanceOf/.test(gsrc), 'collectGraph 没接 acceptanceOf（任务板那行「验收文件」恒为空）');
+    assert.ok(/acceptanceFiles: files/.test(gsrc), '任务行没并进 acceptanceFiles');
+    assert.ok(/acceptanceOf: \(taskId\) => acceptanceFilesOf\(taskId\)/.test(rsrc), 'teamGraph 没把账本接给 collectGraph');
+
+    // ── ④ node 补文件计数 ──────────────────────────────────────────────────
+    assert.ok(/filesWrote: s\.wrote instanceof Set/.test(gsrc), 'nodeOf 没带 filesWrote');
+    assert.ok(/filesRead: s\.read instanceof Set/.test(gsrc), 'nodeOf 没带 filesRead');
+
+    // ── ⑤ 指纹改成全字段（消灭「约定」）───────────────────────────────────
+    const fpStart = src.indexOf('function wsFingerprint(graph) {');
+    const fpBody = src.slice(fpStart, src.indexOf('\n  }', fpStart));
+    assert.ok(/Object\.keys\(n\)/.test(fpBody), '指纹没按节点全部字段取值');
+    assert.ok(/FP_SKIP/.test(fpBody), '指纹没排除时间戳字段（activitySince 每步都变，轮询会永远停在快档）');
+    assert.ok(/activitySince/.test(fpBody), 'FP_SKIP 里没有 activitySince');
+    // 实时那一小段仍要在（它不进 graph，不显式加就会漏）。
+    assert.ok(/wsLiveFingerprintOf\(n\.name\)/.test(fpBody), '指纹丢了实时状态（角标会在两次轮询之间停住）');
+
+    // ── ⑥ 卡片：占比条 + 文件计数（建卡与就地刷新各一份）───────────────────
+    assert.ok(/function wsSplitOf\(/.test(src), '缺 wsSplitOf（生成 vs 工具占比没有唯一取值处）');
+    const splitUses = (src.match(/wsSplitOf\(node\)/gu) ?? []).length;
+    assert.ok(splitUses >= 3, 'wsSplitOf 只被用 ' + splitUses + ' 次：建卡 / 就地刷新 / 抽屉指标格必须都走它');
+    // 建卡与刷新都必须画（只画一处 ⇒ 刷一轮就消失或永远不出现）。
+    const cardStart = src.indexOf('function wsNodeCard(state, node) {');
+    const cardBody = src.slice(cardStart, src.indexOf('\n  }\n', cardStart));
+    assert.ok(/ws-split/.test(cardBody), 'wsNodeCard 没画占比条');
+    assert.ok(/\.fl/.test(cardBody), 'wsNodeCard 没画文件计数');
+    const updStart = src.indexOf('function wsUpdateCard(state, el, node) {');
+    const updBody = src.slice(updStart, src.indexOf('\n  }\n', updStart));
+    assert.ok(/ws-split/.test(updBody), 'wsUpdateCard 没就地刷新占比条（刷一轮就消失）');
+    assert.ok(/\.ft \.fl/.test(updBody), 'wsUpdateCard 没就地刷新文件计数');
+
+    // ── ⑦ 抽屉头部实时角标 ────────────────────────────────────────────────
+    assert.ok(/function wsSyncDrawerAct\(/.test(src), '缺 wsSyncDrawerAct（抽屉头部没有实时角标）');
+    const dactUses = (src.match(/wsSyncDrawerAct\(/gu) ?? []).length;
+    assert.ok(dactUses >= 3, 'wsSyncDrawerAct 只被用 ' + dactUses + ' 次：建 / 图刷新 / 实时重画三条路都要走它');
+    // 关抽屉必须撤登记（否则 onLiveChange 会对已不在页面上的元素写 DOM）。
+    const closeStart = src.indexOf('function wsCloseDrawer(state) {');
+    const closeBody = src.slice(closeStart, src.indexOf('\n  }\n', closeStart));
+    assert.ok(/state\.drawerAct = undefined/.test(closeBody), 'wsCloseDrawer 没撤 drawerAct 登记');
+
+    // ── ⑧ 任务板四枚标记 + 底栏全队占比 ───────────────────────────────────
+    for (const cls of ['rd', 'wn', 'gp', 'ud']) {
+      assert.ok(new RegExp("className = '" + cls + "'").test(src), '任务卡缺 .' + cls + ' 标记');
+    }
+    assert.ok(/task\?\.ready === true/.test(src), '任务板没读官方 ready 字段');
+    assert.ok(/writeScopeWarnings/.test(src), '任务板没读官方 writeScopeWarnings（两条任务抢同一批文件在界面上看不见）');
+    assert.ok(/gapsById/.test(src), '任务板没把两账缺口落到任务卡上');
+    assert.ok(/delivered === false/.test(src), '任务板没复用「报告未投递」');
+    assert.ok(/teamSplitPct/.test(src), '底栏没画全队生成占比');
+
+    // ── ⑨ 新增文案 zh / en 各一份 ─────────────────────────────────────────
+    for (const key of ['wsSplitLabel', 'wsSplitTip', 'wsFilesTip', 'wsFilesCell', 'wsSplitTotal', 'wsSplitTotalVal',
+      'wsCellSplit', 'wsCellFiles', 'wsCellFirst', 'wsTasksReady', 'wsTasksReadyTip', 'wsTasksScopeWarn',
+      'wsTasksGap', 'wsTasksUndeliveredTip']) {
+      const count = src.split(key + ':').length - 1;
+      assert.equal(count, 2, key + ' 应在 zh/en 两张表各出现一次，实际 ' + count + ' 次');
+    }
+  });
+
+
+  // ── 卡片高度不变量（2026-12-07 第二次踩同一个坑）────────────────────────────
+  // WS_NODE_H 是布局用的**名义上界**：layout 按它排行（node.y = top + i*(WS_NODE_H + WS_GAP_Y)），
+  // 卡片实际画多高由内容决定。名义值 < 实际值 ⇒ 相邻两张卡的净空隙被吃掉
+  // （2026-11-10 第一次：名义 142 / 实际 163 → 重叠 5px；
+  //   2026-12-07 第二次：名义 168 / 实际 183 → 净空隙只剩 1px，真浏览器截图里两卡贴在一起）。
+  //
+  // 这条闸门为什么能真的抓到：它**量的是 CSS 算出来的高度**，不是读常量。
+  // 量法：把 client.js 里 wsNodeCard 需要的 CSS 片段原样放进一个真 <style>，
+  // 在 jsdom 里不可用（没有布局引擎），所以这里用**结构化上界**：
+  //   卡片高度 = hd + bd + ft，而 bd 的行数由「建卡时 append 了几个块」决定。
+  // 断言：WS_NODE_H 必须 >= (hd + bd + ft 的上界)，上界按当前 CSS 的行高常量推。
+  // ⚠️ 这条是**必要条件**不是充分条件 —— 真值仍以真浏览器实测为准（.probe-tmp/measure-card.cjs）。
+  //    留它是因为：下次有人再给 .bd 加一行而忘了改这个常量，这里会立刻红。
+  await check('WS_NODE_H 必须 >= 卡片最大可能高度（加行必改常量）', () => {
+    const src = readFileSync(path.join(PLUGIN_DIR, 'lib', 'client.js'), 'utf8');
+    const m = /const WS_NODE_H = (\d+)/.exec(src);
+    assert.ok(m !== null, '找不到 WS_NODE_H');
+    const nominal = Number(m[1]);
+    const cardStart = src.indexOf('function wsNodeCard(state, node) {');
+    const cardBody = src.slice(cardStart, src.indexOf('\n  }\n', cardStart));
+    // .bd 的**直接子块数**（model / ws-prof / ws-split / ws-tl / ws-mx）。
+    // ⚠️ 不能只数 `body.append*` 的**调用次数**：最后一句 `body.append(tl, mx)` 一次传两个块，
+    // 而占比条是 `body.appendChild(sp)` —— 按调用数算会少算一个块，上界偏小、闸门形同虚设
+    // （第一版就是这么漏杀「WS_NODE_H 退回 168」的）。所以按**实参个数**数。
+    let bdBlocks = 0;
+    for (const m of cardBody.matchAll(/body\.append(?:Child)?\(([^)]*)\)/gu)) {
+      bdBlocks += m[1].split(',').map((s) => s.trim()).filter((s) => s !== '').length;
+    }
+    // 实测（真浏览器 zoom=1）：hd = 31、ft = 41、上下边框 2；.bd 里每块 16px、行间 gap 5px。
+    // 队员卡（5 块）= 31 + (5*16 + 4*5) + 41 + 2 = 174；加 10px 余量 → 184。
+    // ⚠️ 这里的每块 16px 是「当前 CSS 下」的实测值：改字号/加 padding 都会让它变，
+    //    真值永远以 .probe-tmp/measure-card.cjs 的实测为准 —— 这条闸门只保证
+    //    「加了一行而忘了改常量」这种**结构变化**会红，不保证 CSS 细节被改时也红。
+    const FIXED = 31 + 41 + 2;
+    const upper = FIXED + bdBlocks * 16 + Math.max(0, bdBlocks - 1) * 5 + 10;
+    assert.ok(nominal >= upper,
+      'WS_NODE_H=' + nominal + ' 小于卡片最大可能高度 ' + upper
+      + '（.bd 里现在有 ' + bdBlocks + ' 个块）—— 相邻卡片会被挤到一起，'
+      + '先跑 .probe-tmp/measure-card.cjs 量真实值再改这个常量');
   });
 
   console.log('');

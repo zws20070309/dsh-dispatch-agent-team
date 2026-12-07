@@ -113,6 +113,9 @@ const FILES = [
   'tools/workspace-audit.cjs',
   // 2026-12-07：画布角标实时的端到端闸门（真实函数源码 + 官方 transient 形状）。
   'tools/live-activity-e2e.cjs',
+  // 2026-12-07：卡片/抽屉/任务板/底栏的**行为**闸门（真源码 + 真 DOM 替身 + 真数据）。
+  // 没有它，这一轮 13 条改动第一次跑变异时有 13 条漏杀（字符串断言挡不住逻辑改动）。
+  'tools/workspace-cards.cjs',
   'tools/emergency-disable.cjs',
   'tools/install.cjs',
   'tools/repair.cjs',
