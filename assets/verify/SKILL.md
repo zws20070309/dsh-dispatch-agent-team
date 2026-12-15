@@ -71,6 +71,12 @@ node tools/ops-mount-check.mjs    # dsh-ops 四组件挂载（不用重启）
 
 **配置页点一次「推荐」按钮**就会按上表填好。
 
+> **判据只看 `spawn_teammate` 回执里的 `toolSurface`**（`tier: "ptc" | "native" | "inherited"`、
+> `runCode: true/false`）。**不要按「预设是不是 ptc」去猜**：这一档由「批量调用」开关决定，
+> 与 agent 预设无关。2026-12-14 第四轮真机就是这么误判的 —— builder 的角色配置是
+> `preset:"ptc" + batch:false`，它拿到 native（没有 `run_code`）**完全正确**，
+> 探针却按「preset=ptc 就该有 run_code」判了 FAIL-A。
+
 > ⚠️ 官方已删掉 `both`（原生 + `run_code` 并存）这一档。历史文档里凡是提到 "both 档"
 > 的都是 2026-10-21 之前的旧口径，不要照着配。
 
@@ -134,6 +140,14 @@ node tools/session-probe.cjs --tools --session <会话子串>   # 该会话真�
 node tools/session-probe.cjs --calls --session <会话子串>   # 它的工具调用明细
 node tools/cache-prefix-audit.cjs --all --tail 200           # 缓存命中与断点（按会话滚动）
 ```
+
+### 两个 2026-12-14 之后的新判据
+
+- **队员每轮第一次工具调用 `unknown tool "X"`**：这是第四轮真机修掉的竞态，修好后**不该再出现**。
+  若又出现，先看状态文件 `notes` 里那名队员挂档那条：写「**同步挂** native/ptc root registry」= 走的新路径
+  （问题在别处）；写「**回落 ctx.plugin**」= 同步挂载失败（多半是官方改了 registry 的导出形状，跑 `drift-check`）。
+- **`report_result 失败：status=completed 与未决项矛盾`**：这是服务端在拦「自相矛盾的完成报告」，不是工具坏了。
+  先解决未决项，或把 `status` 改成 `blocked` / `needs_decision` 再交。
 
 ### ⚠️ 会话日志里**没有**插件的正向执行证据
 

@@ -49,6 +49,37 @@ process.on('exit', () => {
   }
 });
 
+// ── 宿主透明度（2026-12-14，审计稿 P1-2「假绿」的出口条件）──────────────────────
+// selftest 大部分断言是纯逻辑、不碰宿主；但只要有**任何**一条读宿主包，
+// 「测的是哪一份」就必须先说清楚 —— 否则本文件的 PASS 无法自证。
+// 判据：解析 @deepseek-ai/dsh-tools，打印**版本 + realpath**，并与 $DSH_INSTALL_DIR 的
+// 那份对照。不一致时**不报错**（纯逻辑断言仍然有效），但必须**大声说明**，
+// 免得读者把「237/237」当成「已在桌面端 0.3 上验过」。
+const hostProbe = (() => {
+  const out = { plugin: undefined, pluginReal: undefined, host: undefined, same: undefined };
+  try {
+    const resolved = require.resolve('@deepseek-ai/dsh-tools');
+    out.plugin = resolved;
+    try { out.pluginReal = require('node:fs').realpathSync(resolved); } catch { out.pluginReal = resolved; }
+    let dir = path.dirname(resolved);
+    for (let i = 0; i < 6; i += 1) {
+      const manifest = path.join(dir, 'package.json');
+      if (existsSync(manifest)) {
+        const parsed = JSON.parse(readFileSync(manifest, 'utf8'));
+        if (typeof parsed.version === 'string') { out.version = parsed.version; break; }
+      }
+      dir = path.dirname(dir);
+    }
+  } catch { out.plugin = undefined; }
+  return out;
+})();
+console.log('[selftest] 插件侧解析的 dsh-tools：'
+  + (hostProbe.plugin === undefined
+    ? '解析不到（纯逻辑断言照跑，依赖宿主的那几组会 SKIP）'
+    : (hostProbe.version ?? '?') + ' → ' + hostProbe.pluginReal));
+console.log('[selftest] 注意：本文件大部分断言是**纯逻辑**回归；要证明「在桌面端 0.3 上能用」，'
+  + '看 tools/integration-test.cjs --host asar（它直接加载 app.asar 里那份）。');
+
 let passed = 0;
 const failures = [];
 /** 环境不满足而未执行的检查组数（junction 悬空等）。非 0 时退出码用 2，与「真实回归失败」的 1 区分开。 */
@@ -389,7 +420,15 @@ function functionBodyOf(source, needle) {
     // 判据必须是「未注释的调用」：/\s*noteRejectedSpawnName\(entry\.name\);/ 且该行行首不是注释符。
     // （第一版用 body.includes()，把注释掉的调用也算命中——变异测试当场抓出这个空转闸门。）
     assert.ok(/^\s*noteRejectedSpawnName\(entry\.name\);/mu.test(body), 'disposeInstalled 必须把 entry.name 同步入账（等官方拒绝才记住=第一次 spawn 必撞，第六轮 3/9 组就是这条路径）');
-    assert.ok(body.includes("spawnRoutes.delete(entry.name)"), 'dispose 路径定位漂了（没找到路由清理段）');
+    // ⚠️ 2026-12-14 第三轮真机 P5 改的语义：dispose **不许**清 spawnRoutes / spawnEfforts。
+    // 官方可续期子代理每一轮结束都发 agent/disposed；清了钉子，第 2 轮 memberWantedRoute
+    // 只剩角色配置那条 → 显式 spawn 的模型第 2 轮被换回角色默认，和已固定的步进选择不一致
+    // → 官方抛 "agent/request proposed ... after step preparation fixed ..." 整轮作废。
+    // 钉子按语义活到插件卸载（disposeAll 统一 clear）；名字官方永不复用，不会串。
+    assert.equal(/^\s*spawnRoutes\.delete\(entry\.name\)/mu.test(body), false,
+      'disposeInstalled 又清了 spawnRoutes —— 显式 spawn 的模型会在第 2 轮被换回角色默认，整轮崩（真机 verify-p3）');
+    assert.equal(/^\s*spawnEfforts\.delete\(entry\.name\)/mu.test(body), false,
+      'disposeInstalled 又清了 spawnEfforts —— 显式强度会在第 2 轮丢失');
     return true;
   });
 
@@ -675,7 +714,7 @@ function functionBodyOf(source, needle) {
     //     的英文侧全是 … Auditor / Critic / Verifier，中文侧才是各自的分工说明；
     //   * 字节：每个队员省 8~19 字符（平均 12），12 个角色合计 143 字符；
     //     这条前缀每个队员每一轮都要重付（缓存未命中时）。
-    // labelEn **不删**：配置页（lib/client.js:3544）与 ROLES 契约（INTERFACES §1）
+    // labelEn **不删**：配置页（lib/client.js:3563）与 ROLES 契约（INTERFACES §1）
     // 仍在用它给人看英文名。这里断的是「不许进模型读的那半」。
     const leadText = playbook.PLAYBOOK + playbook.TEAM_POLICY + playbook.TEAMMATE_CARD;
     for (const role of roster.ROLES) {
@@ -1812,10 +1851,13 @@ function functionBodyOf(source, needle) {
     assert.ok(start >= 0, '读不到 rebindMemberPreset：换预设的机制变了，这条门要重读');
     const end = src.indexOf('\n}', start);
     const body = src.slice(start, end < 0 ? src.length : end);
-    const swaps = [...body.matchAll(/await\s+agentPresets\.(select|mount)\(/g)].map((m) => m.index);
-    assert.equal(swaps.length, 2, '换继承面的两处 await 数量变了（实得 ' + swaps.length + '）：本门的判据要重读');
+    // 三处换继承面的 await：官方 select、官方 mount（恢复记录）、以及锁定兜底的
+    // recompose/mount 包装（await fallback(want)）—— 第三处是 2026-12-14 第三轮真机补的：
+    // 以前 persona 钉在 await fallback(want) 之后，太晚（装配在 await 期间已完成）。
+    const swaps = [...body.matchAll(/await\s+(?:agentPresets\.(?:select|mount)|fallback)\(/g)].map((m) => m.index);
+    assert.equal(swaps.length, 3, '换继承面的三处 await 数量变了（实得 ' + swaps.length + '）：本门的判据要重读');
     const pins = [...body.matchAll(/pinMemberPersona\(/g)].map((m) => m.index);
-    assert.ok(pins.length >= 2, '两处换预设前都要钉一句，实得 ' + pins.length + ' 处');
+    assert.ok(pins.length >= 3, '三处换预设前都要钉一句，实得 ' + pins.length + ' 处');
     for (const pinAt of pins) {
       const nextSwap = swaps.find((at) => at > pinAt);
       assert.notEqual(nextSwap, undefined, '有一句 pinMemberPersona 落在两处换继承面之后（等于永远赶不上第一次装配）');
@@ -4403,33 +4445,335 @@ function functionBodyOf(source, needle) {
     assert.deepEqual(dangling, [], '这些章节指针指向了不存在的章节：' + dangling.join(' | '));
   });
 
-  await check('配置页路由必须先过官方 connection.requestRejection，再走自定义头（2026-11-30 安全披露）', () => {
+  await check('配置页准入闸按宿主能力分派（0.3 删了 requestRejection，只剩 admit）', async () => {
     // 披露来源：awesome-dsh-plugin PR #19797 合并时维护者补的条目说明原文——
     //   「检测到 webServer.register 路由未调用 DSH connection.requestRejection / connection.admit，
     //     且 engines.dsh 未限定 >=0.2.3」。
-    // 官方语义（宿主 docs/subsystems/web-server.md 的 ctx.connection 一节逐字）：
-    //   requestRejection = "Apply Connection's Host/Origin checks and browser authentication
-    //   to another Web route"，返回拒绝状态码或 undefined。官方 dsh-host-open-in-app 的每个路由
-    //   handler 第一句就是它。这道闸补的正是我们原来两道闸（自定义头 + Origin 同源）盖不住的：
-    //   Host/Origin 栅栏（DNS rebinding）与浏览器登录凭证（本机其它进程直打端口）。
+    // 这道闸补的是我们原来两道闸（自定义头 + Origin 同源）盖不住的：Host/Origin 栅栏
+    // （DNS rebinding）与浏览器登录凭证（本机其它进程直打端口）。
+    //
+    // ⚠️ 2026-12-14 真机 P0：旧判据要求源码里出现 `requestRejection(req)`，把 **0.2 的糖**
+    //   固化成了唯一正确答案。0.3.0-rc.1 删掉了这层糖（0.2.2-rc.5 的
+    //   dsh-client-connection/lib/index.js:737-740 里它只是 admit() 后取 rejection），
+    //   于是判据 240/240 全绿、真机配置页整页 500。现在改成**行为判据**：
+    //   直接 import lib/index.js，拿 admissionRejection 打三种宿主形态。
+    const { pathToFileURL } = require('node:url');
+    const mod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href);
+    assert.equal(typeof mod.admissionRejection, 'function',
+      'lib/index.js 必须导出 admissionRejection（行为测试的入口）');
+
+    // ① 旧宿主（0.2）：有 requestRejection 就优先用它，拒绝码原样透出
+    const seen = [];
+    const legacy = {
+      requestRejection: (req) => { seen.push(['rr', req]); return 403; },
+      admit: () => { throw new Error('有 requestRejection 时不该走 admit'); },
+    };
+    assert.equal(mod.admissionRejection(legacy, 'REQ-LEGACY'), 403, 'requestRejection 的拒绝码必须原样透出');
+    assert.deepEqual(seen, [['rr', 'REQ-LEGACY']], 'requestRejection 必须优先（0.2 语义）');
+
+    // ② 当前宿主（0.3）：只有 admit，{rejection} 必须转成状态码 —— 用户那条 500 的路径
+    assert.equal(mod.admissionRejection({ admit: () => ({ rejection: 401 }) }, {}), 401,
+      'admit 返回 {rejection:401} 时必须拒绝 —— 0.3 上没有 requestRejection，这是唯一拒绝路径');
+    // ③ 0.3 放行：admit 返回 {peer}
+    assert.equal(mod.admissionRejection({ admit: () => ({ peer: { id: 'p' } }) }, {}), undefined,
+      'admit 返回 {peer} 必须放行');
+    // ④ 两个 API 都没有：必须抛（不许静默放行），调用点按 500 拒绝
+    assert.throws(() => mod.admissionRejection({}, {}), /既没有/u,
+      '两个准入 API 都没有时必须抛错 —— 静默放行等于把两道闸全丢了');
+
+    // ⑤ 源码层防回退：handleApi 不许再裸调 requestRejection（那正是这次 P0 的形态）
     const src = readFileSync(path.join(__dirname, '..', 'lib', 'index.js'), 'utf8');
-    // ① 必须有取服务并调用 requestRejection 的路径
     assert.ok(/function pickConnection\(ctx\)/u.test(src), 'index.js 必须有 pickConnection（取官方 connection 服务）');
-    assert.ok(/requestRejection\(req\)/u.test(src), 'handleApi 必须调用 connection.requestRejection(req)');
-    // ② 调用抛错时按最严处理（不许因为判不出来就放行）
-    assert.ok(/官方准入校验失败/u.test(src), 'requestRejection 抛错必须按 500 拒绝，不许静默放行');
-    // ③ 顺序：requestRejection 必须出现在自定义头校验**之前**
-    const atRejection = src.indexOf('connection.requestRejection(req)');
+    // 只抓**赋值调用**形态：注释里允许引述历史（"旧写法是 connection.requestRejection(req)"），
+    // 但代码里不许再有。上一版判据扫全文，结果被自己的注释判红 —— 同类错误第二次。
+    assert.ok(!/rejection\s*=\s*connection\.requestRejection\(/u.test(src),
+      'handleApi 不许裸调 connection.requestRejection：0.3 没这个方法，会抛 TypeError 让配置页整页 500');
+    assert.ok(/admissionRejection\(connection, req\)/u.test(src), 'handleApi 必须走 admissionRejection(connection, req)');
+    // ⑥ 顺序：准入闸必须排在自定义头校验**之前**
+    const atRejection = src.indexOf('admissionRejection(connection, req)');
     const atGateHeader = src.indexOf("header('x-dsh-plugin')");
     assert.ok(atRejection >= 0 && atGateHeader >= 0, '抓不到两道闸的位置（判据漂了）');
     assert.ok(atRejection < atGateHeader, '官方准入闸必须排在自定义头之前（前者挡 DNS rebinding + 凭证，后者只挡跨站）');
-    // ④ 服务缺席必须降级并留痕，不许静默
+    // ⑦ 调用抛错时按最严处理（不许因为判不出来就放行）
+    assert.ok(/官方准入校验失败/u.test(src), '准入判不出来时必须按 500 拒绝，不许静默放行');
+    // ⑧ 服务缺席必须降级并留痕，不许静默
     assert.ok(/未取到官方 connection 服务/u.test(src), 'connection 缺席时必须记诊断（不静默降级）');
+    // ⑨ 0.3 的官方范式：route 必须显式声明 auth:'required'（WebServer 在 dispatch 前据此准入）
+    assert.ok(/auth: 'required'/u.test(src), "路由必须显式声明 auth: 'required'（0.3 WebServer 按它决定 dispatch 前是否准入）");
     // ⑤ engines.dsh 必须声明（维护者同一条披露的后半句）
     const pkg = JSON.parse(readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
     assert.ok(typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh !== '', 'package.json 必须声明 engines.dsh（否则装到不支持的宿主上会静默失效）');
-    assert.ok(/0\.2\./u.test(pkg.engines.dsh), 'engines.dsh 必须覆盖 0.2.x 这条线（否则当前 rc 装机会被判不满足）');
+    // ⚠️ 2026-12-14（0.3.0-rc.1）：判据从「必须含 0.2.x」改成「必须**盖住当前运行的宿主**」。
+    // 旧判据是为了防止「装了不支持的宿主却静默失效」，但它把载体写死成了 0.2.x ——
+    // 0.3 的插件应当声明 ^0.3.0-rc.1，再用旧判据就成了「越正确越红」。
+    // 新判据保留同一条意图，且可执行：用 semver 判「宿主版本 ∈ 声明范围」，
+    // 覆盖不上就红（那才是真的会静默失效）。宿主版本优先取 $DSH_INSTALL_DIR 的 manifest。
+    const hostVersion = (() => {
+      const fs = require('node:fs');
+      const install = process.env.DSH_INSTALL_DIR;
+      if (typeof install === 'string' && install !== '') {
+        try {
+          const m = JSON.parse(fs.readFileSync(require('node:path').join(install, 'package.json'), 'utf8'));
+          if (typeof m.version === 'string') return m.version;
+        } catch { /* 落到下面的兜底 */ }
+      }
+      return '0.0.0-unknown';
+    })();
+    // ⚠️ 2026-12-14 变异实证（M4 没被杀掉）：原判据是 `if (!hostVersion.endsWith('-unknown'))` →
+    // 读不到 manifest（普通 node 读不进 app.asar，readFileSync 抛 ENOENT）就**整条跳过**，
+    // 于是把 engines.dsh 退回 ^0.2.0-rc.2 这条闸门仍然绿。那就是我在审计稿里批评的静默降级。
+    // 现在：能拿到版本就走 semver 硬判；拿不到必须走**弱判据**（不许跳过）。
+    if (hostVersion.endsWith('-unknown')) {
+      assert.ok(/\^0\.[3-9]\./u.test(pkg.engines.dsh),
+        `engines.dsh（${pkg.engines.dsh}）的下界停在 0.2.x 或更早 —— 桌面端已升级到 0.3，装上去会被判不满足`
+          + '（宿主 manifest 读不到时只能走这条弱判据，但判据仍然要判）');
+    } else {
+      const range = pkg.engines.dsh;
+      const satisfied = (() => {
+        try {
+          const semver = require('semver');
+          return semver.satisfies(hostVersion, range, { includePrerelease: true });
+        } catch {
+          // 没装 semver 时不猜：退化成「range 里出现宿主的主次版本号」这条弱判据。
+          const majorMinor = hostVersion.split('.').slice(0, 2).join('\\.');
+          return new RegExp(majorMinor, 'u').test(range);
+        }
+      })();
+      assert.ok(satisfied, `engines.dsh（${range}）盖不住当前宿主 ${hostVersion} —— 装上去会被判不满足或静默失效`);
+    }
     return true;
+  });
+  await check('配置页准入闸：宿主在 dispatch 前已准入时，handler 不许再调 connection（0.3 上会炸）', () => {
+    // 2026-12-14 真机**第二次** P0（用户截图：「不能配置队员信息」，红条写
+    // cannot get property "connection.authentication" without inject）。
+    //
+    // 机制（不是猜测，是 cordis 源码事实）：
+    //   * HostConnectionService 有个实例字段叫 `authentication`（dsh-client-connection
+    //     lib/index.js:363/378），而它同时是一个**服务名** "connection.authentication"（:607）；
+    //   * cordis 的 createTraceable get 陷阱（cordis/lib/index.js:136）看到
+    //     `useSite.reflect.props["connection.<prop>"]` 存在，就把属性访问**转成服务访问**；
+    //   * 我们的 fiber 只 inject webServer（刻意的），locate("connection.authentication") 失败
+    //     → 抛 cannot get property ... without inject → 我们 catch 成 500 → 整页打不开。
+    // 结论：0.3 上**不能**从插件侧调 connection.admit。官方也是这么设计的 ——
+    // WebServer 在调 handler 之前已按 route.auth 完成准入（dsh-host-webserver:501/656）。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'index.js'), 'utf8');
+    assert.ok(/function webServerAdmitsBeforeDispatch\(/u.test(src),
+      'index.js 必须有 webServerAdmitsBeforeDispatch（判宿主有没有 dispatch 前准入层）');
+    assert.ok(/typeof web\.authorize === 'function'/u.test(src),
+      '判据必须看 webServer.authorize 是不是函数（0.3 有、0.2 没有）');
+    assert.ok(/const preAdmitted = webServerAdmitsBeforeDispatch\(ctx\)/u.test(src),
+      'handleApi 必须计算 preAdmitted');
+    const at = src.indexOf('} else if (preAdmitted) {');
+    assert.ok(at >= 0, '必须有 `else if (preAdmitted)` 分支');
+    const end = src.indexOf('} else {' + String.fromCharCode(10) + '    let rejection;', at);
+    assert.ok(end > at, 'preAdmitted 分支后面必须还有 else（0.2 的自查路径）');
+    const branch = src.slice(at, end);
+    assert.equal(/admissionRejection\(/u.test(branch), false,
+      'preAdmitted 分支里又调了 admissionRejection —— 0.3 上会抛 cannot get property "connection.authentication" without inject，整页 500');
+    const elseBranch = src.slice(end, src.indexOf('if (String(req.method', end));
+    assert.ok(/admissionRejection\(connection, req\)/u.test(elseBranch),
+      '0.2 路径（webServer 没有 authorize）必须仍然自查，否则老宿主裸奔');
+    return true;
+  });
+
+  await check('队员预设：select 被「会话已开播」锁住时必须用 recompose 兜底（否则队员永远没有 run_code）', () => {
+    // 2026-12-14 真机 session-d710ceb7：builder 配了 preset:"ptc"，队员照样只有原生 127 项工具、
+    // 没有 run_code / report_result / team_task_*。status notes 原文：
+    //   「队员预设 ptc 未生效：这名队员的会话已经开播（官方锁定切换），保持 dispatch-mode」
+    // 官方 select() 在 openTurnStartSeq !== null **或** 可选择性投影是 'started' 时抛 locked
+    // （dsh-agent-preset-registry/lib/index.js:838）—— 而刚 spawn 完、一次请求都没发的队员
+    // 照样被判 started（投影在会话建立时就写了）。原来我们只记一条「未生效」就放弃。
+    // 官方自己留了另一条路 recompose(ctx,id)（:817）= mount + emit("tools/change")，不检查锁。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    assert.ok(/agentPresets\.recompose/u.test(src),
+      '锁死时必须用官方 recompose 兜底（它 = mount + emit tools/change，不检查锁）');
+    assert.ok(/agentPresets\.mount/u.test(src),
+      'recompose 缺席时必须有 mount 退路（只挂组合、不 emit）');
+    assert.ok(/已挂上（官方 select 因「会话已开播」锁住/u.test(src),
+      '兜底成功必须留痕 —— 否则用户只看到「未生效」，永远不知道工具面其实已经换了');
+    // 兜底只能在 locked 分支里，不能被写成无条件的（否则每次 sync 都强制重挂组合）
+    assert.ok(/if \(\/locked\|already started\/iu\.test\(text\)\) \{/u.test(src),
+      'recompose/mount 兜底必须由 locked 判据把关，不能无条件执行');
+    return true;
+  });
+
+  await check('队员预设：recompose 的准入判据 —— 拿不到信息按「允许」处理，真正的闸是每人只重绑一次', () => {
+    // 官方 recompose 的契约原文：「Rebind an Agent **whose preset can still change**;
+    // the caller owns that check」（dsh-agent-preset-registry:812-813）。所以「该不该绕过」
+    // 完全由我们判。判据取 agents.turnBoundaryOf(session).openTurnStartSeq === null。
+    // 这条直接跑真函数体（不是正则）：五种输入必须各自给出正确布尔，尤其「拿不到就 false」。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const start = src.indexOf('function canRecomposeBeforeStart(');
+    assert.ok(start >= 0, 'lib/runtime.js 必须有 canRecomposeBeforeStart');
+    const end = src.indexOf(String.fromCharCode(10) + '}' + String.fromCharCode(10), start) + 3;
+    const body = src.slice(start, end);
+    const pick = (ctx, name) => ctx.get(name);
+    const fn = new Function('pick', body + '; return canRecomposeBeforeStart;')(pick);
+    const withBoundary = (b) => ({ get: () => ({ turnBoundaryOf: () => b }) });
+    // ⚠️ 2026-12-14 第二轮真机把这条的默认值打回过：原来「拿不到 = false（不冒险）」，
+    // 而真机上 agents / turnBoundaryOf 恰恰拿不到（队员作用域 ctx 上没有），于是判据恒 false，
+    // 队员永远停在 dispatch-mode、没有 run_code。语义纠正：这个函数答的是「**现在换安全吗**」，
+    // 不是「有没有资格换」；拿不到时真正的保护是 recomposedMembers（每人只重绑一次）。
+    assert.equal(fn({ get: () => undefined }, { session: {} }), true, '拿不到 agents 服务时必须 true（拿不到≠禁止；闸在 recomposedMembers）');
+    assert.equal(fn({ get: () => ({}) }, { session: {} }), true, 'agents 没有 turnBoundaryOf 时必须 true');
+    assert.equal(fn(withBoundary({ openTurnStartSeq: 7 }), { session: {} }), false, '判据**明确**说这一轮正在跑时必须 false');
+    assert.equal(fn(withBoundary({ openTurnStartSeq: null }), { session: {} }), true, '这一轮还没开时必须 true（否则新队员永远拿不到 run_code）');
+    assert.equal(fn({ get: () => ({ turnBoundaryOf: () => { throw new Error('boom'); } }) }, { session: {} }), true,
+      '判据自己抛错时按「拿不到」处理 = true');
+    assert.equal(fn(withBoundary({ openTurnStartSeq: null }), {}), true, '没有 session 时也按拿不到处理 = true');
+    // 真正的闸必须存在，且兜底分支必须真的读它（否则「每人一次」只是注释）
+    assert.ok(/const recomposedMembers = new Set\(\)/u.test(src), '必须有进程内 recomposedMembers（每人只重绑一次）');
+    assert.ok(/!recomposedMembers\.has\(memberId\)/u.test(src), '兜底准入必须读 recomposedMembers');
+    assert.ok(/recomposedMembers\.add\(memberId\)/u.test(src), '真的兜底之后必须记账');
+    return true;
+  });
+
+  await check('报告判定：verdict 的返回形状必须能被输出 schema 收下（键全声明、无 undefined 键）', () => {
+    // 2026-12-14 第二轮真机（session-d710ceb7）的新 P0：判定**落账完全正确**（self-claimed 降级、
+    // independent 都对），但 6/6 次调用都报 invalid output —— 调用方一条结果都拿不到。
+    // 两个形状缺陷：
+    //   ① runtime 往 entry.verdict 写 at，而 tools.js 的 verdict 输出 schema 是
+    //      additionalProperties:false 且**没声明 at** → "value.verdict.at" is not a declared property；
+    //   ② reason 写成 `reason: '' ? void 0 : reason` → 对象里留一个 undefined 键 →
+    //      整个返回值不是 lossless JSON → value is not lossless JSON。
+    // 这条钉的就是这两个形状（不是文案）：at 必须在 schema 里，reason 必须条件展开。
+    const tsrc = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const rsrc = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const schemaAt = tsrc.indexOf('verdict: {');
+    assert.ok(schemaAt >= 0, 'tools.js 必须有 verdict 的输出 schema');
+    const schemaBody = tsrc.slice(schemaAt, tsrc.indexOf('    },', schemaAt));
+    assert.ok(/\bat:\s*\{\s*type:\s*'string'\s*\}/u.test(schemaBody),
+      'verdict 输出 schema 必须声明 at（否则宿主报 "value.verdict.at" is not a declared property）');
+    for (const key of ['state', 'by', 'requested', 'independent']) {
+      assert.ok(new RegExp('\\b' + key + ':\\s*\\{', 'u').test(schemaBody), 'verdict 输出 schema 必须声明 ' + key);
+    }
+    const entryAt = rsrc.indexOf('entry.verdict = {');
+    assert.ok(entryAt >= 0, 'runtime.js 必须写 entry.verdict');
+    const entryBody = rsrc.slice(entryAt, rsrc.indexOf('};', entryAt));
+    assert.ok(!/\?\s*void 0/u.test(entryBody),
+      'entry.verdict 里不许出现 `? void 0`（残留 undefined 键会让返回值不是 lossless JSON，宿主整条拒收）');
+    assert.ok(/\.\.\.\(reason === '' \? \{\} : \{ reason \}\)/u.test(entryBody),
+      'reason 必须条件展开（...(reason === \'\' ? {} : { reason })），不能留 undefined 键');
+    // 反向：schema 声明的每个键都必须真的会被写出来（否则声明了也是空话）
+    assert.ok(/\bat:\s*new Date\(\)\.toISOString\(\)/u.test(entryBody), 'entry.verdict 必须写 at（schema 声明了它）');
+    return true;
+  });
+  await check('团队开启：ctx.root 不许再被访问（0.3 删了它，访问是抛而不是 undefined）', () => {
+    // 2026-12-14 真机 session-d710ceb7 的 P0，用户截图：
+    //   「执行失败：开启智能体团队失败：cannot get property "root" without inject」
+    // 根因：0.2 的 cordis 在 Context 上挂了 root 访问器，**0.3 删了它**（只留
+    // static root = symbols.root）。而 ctx 是 reflect 代理 —— 访问不存在的属性**会抛**。
+    // 原来那句 `ctx.root !== undefined` 本身就抛，且写在 try 外：
+    //   state.roots 已记、setEnabled 却没跑 → 任务板从此恒 TEAM_DISABLED。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    // ① 去掉注释行后，代码里不许再出现 ctx.root 属性访问
+    const codeLines = src.split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/u.test(line));
+    const bad = codeLines.filter((line) => /\bctx\.root\b|\b\.ctx\.root\b/u.test(line));
+    assert.deepEqual(bad, [],
+      'lib/runtime.js 又出现 ctx.root 访问（0.3 的 cordis 没这个属性，访问即抛 cannot get property "root" without inject）：' + bad.join(' | '));
+    // ② 必须改成走 cordis 公开结构 ctx.fiber.parent
+    assert.ok(/function globalContextOf\(/u.test(src), '必须有 globalContextOf（用 ctx.fiber.parent 逐级取顶层 ctx）');
+    assert.ok(/cur\.fiber/u.test(src), 'globalContextOf 必须走 ctx.fiber（cordis 公开结构，不是猜的属性）');
+    assert.ok(/target = globalContextOf\(ctx\)/u.test(src), 'watchAgents 必须用 globalContextOf 取 target');
+    // ③ 订阅失败不许打掉开团主路径
+    assert.ok(/try \{\s*\n\s*watchAgents\(ctx\);/u.test(src),
+      'enable() 里的 watchAgents(ctx) 必须包在 try 里（订阅失败绝不能打掉开团主路径）');
+    // ④ 半开过的会话必须能被「再按一次 /team」修回来
+    assert.ok(/幂等补调/u.test(src),
+      '幂等分支必须补调 setOfficialTeamMode —— 否则上次 enable 中途抛过的会话，任务板永远 TEAM_DISABLED');
+    return true;
+  });
+
+  await check('团队名册只有一个读取入口：不许再直接调 agentTeams.listMembers（0.3 没有它）', () => {
+    // 2026-12-14 真机的**连带发现**（修配置页 P0 时顺手扫出来的第二个同类缺陷）：
+    // 0.3.0-rc.1 的 TeamService 只有 {isEnabled,setEnabled,createTask,getTask,listTasks,updateTask}
+    // （asar 实读 dsh-agent-team/lib/index.js），**没有 listMembers**；成员面搬到了
+    // ctx.subagents（listDescendants / rootOf）。tools.js 原来有三处直接调它，
+    // 全在 try/catch 里 —— 于是不崩，但**静默降级**：
+    //   · spawn 的名字去重失效（takenNames 只剩 'lead'）
+    //   · Ticket.owner 强校验形同虚设（永远走「名册读不到」→ 放行）
+    //   · agent_id 不再被翻译成名字（resolveTarget 恒 return raw）
+    // 这三条在当时都是全绿的：替身 agentTeams 自带 listMembers，比真宿主**宽**。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    // ① 去掉注释行后，直接调用点必须为零
+    const codeLines = src.split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/u.test(line));
+    const direct = codeLines.filter((line) => /agentTeams\.listMembers\s*\(/u.test(line));
+    assert.deepEqual(direct, [],
+      'lib/tools.js 又出现了 direct agentTeams.listMembers 调用（0.3 没有这个方法，会静默降级）：' + direct.join(' | '));
+    // ② 唯一入口存在，且它走的是两代分派的 team-api
+    const at = src.indexOf('async function readMemberRows(');
+    assert.ok(at >= 0, 'lib/tools.js 必须有 async readMemberRows（名册的唯一读取入口）');
+    const body = src.slice(at, src.indexOf('\n}', at));
+    assert.ok(/teamApi\.listMembers\(/u.test(body), 'readMemberRows 必须走 teamApi.listMembers（它内部做了 0.2/0.3 分派）');
+    assert.ok(/subagentsOf\(agentTeams\)/u.test(body), 'readMemberRows 必须把 subagents 传下去（0.3 的成员面在 ctx.subagents）');
+    // ③ 三个消费方必须是 async（名册在 0.3 上是 async 的，同步函数拿不到）
+    for (const name of ['takenNames', 'ownerRejection', 'resolveTarget']) {
+      assert.ok(new RegExp('async function ' + name + '\\(', 'u').test(src),
+        'lib/tools.js 的 ' + name + ' 必须是 async（0.3 的名册读取是异步的）');
+    }
+    return true;
+  });
+  await check('Verifier：report_result 必须真的暴露 verdict，且 by 由服务端填（不许模型自述）', () => {
+    // 上一轮我把 verdictReport() 写在 lib/runtime.js 里，**但从没接到工具上** ——
+    // 于是「Verifier 判定独立性」在真机上根本无处下手：队员没有参数可传，返回值里也没有
+    // verdict 字段。7 条边界断言全绿，功能却为零。这条门钉的就是「接线」这件事本身。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    // ① 输入 schema 里有 verdict，且三档枚举
+    assert.ok(/verdict: \{/u.test(src), 'report_result 的参数里必须有 verdict（否则 Verifier 无处下手）');
+    assert.ok(/enum: \['accepted', 'rejected', 'needs-human'\]/u.test(src),
+      'verdict.state 必须是 accepted / rejected / needs-human 三档');
+    // ② 输出 schema 里有 verdict.state / verdict.by（不加就永远看不见判定结果）
+    assert.ok(/state: \{ type: 'string', required: true \},[\s\S]{0,80}by: \{ type: 'string', required: true \}/u.test(src),
+      'REPORT_VALUE_SCHEMA 必须暴露 verdict.state 与 verdict.by');
+    // ③ by 由服务端填：必须是 `by: name`，且**绝不**读模型自述
+    assert.ok(/by: name,/u.test(src), 'verdict 的 by 必须取调用者名（name）');
+    assert.equal(/verdictInput\.by|args\.verdict\.by/u.test(src), false,
+      'execute 里读了模型自述的 by —— 独立性就没了（作者自己填一个别人的名字就能假通过）');
+    // ④ 省略 target 时回落到 name（判自己刚交的这份 → 必然 self-claimed）
+    assert.ok(/target: typeof verdictInput\.target === 'string'/u.test(src),
+      'target 省略时必须回落到 name（自己判自己 → self-claimed）');
+    // ⑤ 形状校验必须在投递之前（参数错要立刻抛，不能报告已发出而 verdict 失败）
+    const atThrow = src.indexOf("report_result 的 verdict.state=rejected 必须带 reason");
+    const atSend = src.indexOf('await teamApi.sendMessage({', src.indexOf("name: REPORT_TOOL_NAME"));
+    assert.ok(atThrow > 0 && atSend > 0 && atThrow < atSend,
+      'verdict 的形状校验必须排在投递之前（否则模型会以为整份报告都没成，重发一遍）');
+    return true;
+  });
+
+  await check('名册读取：能力缺失时必须返回 undefined（读不到），不是 []（空名册）', async () => {
+    // 为什么必须单测这一条：team-api.listMembers 在 subagents 也不可用时**返回 []**
+    // （它的末行 `if (typeof subagents?.listDescendants !== 'function') return []`）。
+    // [] 在 lib/tools.js 里表示「名册确实为空」—— 如果直接采信，owner 校验会从
+    // 「读不到 → 放行并留痕」变成「读不到 → 全拒」，正常的 claim 会被全部拦下，
+    // 而症状是「任务板突然谁都不让认领」，没人会想到根因在名册返回值上。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+    const start = src.indexOf('async function readMemberRows(');
+    assert.ok(start >= 0, 'lib/tools.js 必须有 async readMemberRows');
+    const end = src.indexOf(String.fromCharCode(10) + '}' + String.fromCharCode(10), start) + 3;
+    const body = src.slice(start, end);
+    const make = (teamApi, subagentsOf) => new Function('teamApi', 'subagentsOf', body + '; return readMemberRows;')(teamApi, subagentsOf);
+
+    // ① 两个源都没有 → 读不到（undefined），不是空名单
+    const noSource = make({ listMembers: async () => [] }, () => undefined);
+    assert.equal(await noSource({ id: 't' }, {}), undefined,
+      '两个名册源都缺席时必须返回 undefined —— 返回 [] 会让 owner 校验把所有人拒掉');
+
+    // ② 有源就必须真的读，并把 subagents 原样传下去
+    let seenSubagents;
+    let calls = 0;
+    const withSource = make(
+      { listMembers: async (options) => { calls += 1; seenSubagents = options.subagents; return [{ name: 'builder-1', id: 's1' }]; } },
+      () => ({ listDescendants: async () => [] }),
+    );
+    const rows = await withSource({ id: 't' }, {});
+    assert.equal(calls, 1, '有源时必须真的读一次');
+    assert.deepEqual(rows, [{ name: 'builder-1', id: 's1' }], '名册行必须原样透出');
+    assert.ok(seenSubagents !== undefined && typeof seenSubagents.listDescendants === 'function',
+      'subagents 必须传给 team-api（0.3 的成员枚举入口在它上面）');
+
+    // ③ 读失败 → undefined（不是把异常抛给工具调用方）
+    const boom = make({ listMembers: async () => { throw new Error('boom'); } }, () => ({ listDescendants: async () => [] }));
+    assert.equal(await boom({ id: 't' }, {}), undefined, '名册读失败必须是 undefined（调用方按读不到处理）');
   });
   await check('验证戳：格式说明与查询入口必须存在，且三态可识别（P1-G，observe 模式）', () => {
     // 博客《How the Claude Code team thinks about verification》原话 "we stamp each commit with
@@ -4640,7 +4984,7 @@ function functionBodyOf(source, needle) {
     // ② 冻结匹配必须能扛住 cwd 错位（尾段比对）。三种 cwd 都要拦住绝对路径写入。
     const absTarget = path.resolve('.probe-tmp/verify3/locked.test.mjs');
     const frozenRel = ['.probe-tmp/verify3/locked.test.mjs'];
-    for (const cwd of ['D:/Desktop/临时', undefined, 'D:/Desktop/插件/dsh-dispatch-agent-team']) {
+    for (const cwd of ['D:/work/scratch', undefined, 'D:/work/repo']) {
       const hit = fg.findFrozenHit([absTarget], frozenRel, cwd);
       assert.ok(hit !== undefined, 'cwd=' + String(cwd) + ' 时必须仍能拦住绝对路径的冻结文件（真机就是这里漏的）');
     }
@@ -4970,7 +5314,9 @@ function functionBodyOf(source, needle) {
     ].join('\n');
     const r4 = tools.validateReport({
       status: 'completed', summary: 'R4 终检按指令完成', task_id: 'task-4',
-      acceptance: r4Acceptance, unresolved: ['edit 被拒（预期）'], changed_files: ['ok.mjs'],
+      // 2026-12-14 第四轮真机后收紧：completed 不许带未决项（未决项的定义就是「每一项都阻止验收」）。
+      // 「edit 被拒（预期）」属于**预期结果**，应当写进 summary/evidence，而不是 unresolved。
+      acceptance: r4Acceptance, unresolved: [], changed_files: ['ok.mjs'],
     });
     assert.equal(r4.evidence.length, 0, '夹具应当没有 evidence（复刻真机）');
     assert.ok(r4.acceptance.length > 100);
@@ -4989,6 +5335,102 @@ function functionBodyOf(source, needle) {
     assert.throws(() => tools.validateReport({ status: 'completed', summary: 'x', evidence: ['not run'], acceptance: 'not run（环境没装）' }), /没有.?跑|矛盾/u);
     // ⑥ blocked 仍然允许什么都不给（诚实通道不许被收紧）。
     assert.equal(tools.validateReport({ status: 'blocked', summary: '等外部条件' }).acceptance, tools.NOT_VERIFIED_ACCEPTANCE);
+  });
+
+  await check('report_result：completed 不许带未决项（2026-12-14 第四轮真机 tester-p4 的判定依据）', async () => {
+    // 现场：builder-p4 的 completed 报告里带着 2 条「每一项都阻止验收」的未决项，
+    // 第一次因 acceptance 写「未运行」被拒，第二次只改验收措辞就过了 —— tester-p4 因此判 rejected。
+    // 规则必须由服务端定死：completed + 非空 unresolved 是语义矛盾，不能靠 Lead 肉眼发现。
+    const tools = await load('tools.js');
+    assert.throws(
+      () => tools.validateReport({
+        status: 'completed',
+        summary: '做完了',
+        acceptance: 'node tools/selftest.cjs → 248 passed',
+        evidence: ['node tools/selftest.cjs → 248 passed'],
+        unresolved: ['run_code 不存在，process.version 未知'],
+      }),
+      /未决项/u,
+      'completed + unresolved 必须被拒',
+    );
+    // 同样的内容改成 blocked 必须放行 —— 诚实通道不许被这次收紧误伤。
+    const blocked = tools.validateReport({
+      status: 'blocked',
+      summary: '做完了但有一项没解决',
+      acceptance: 'node tools/selftest.cjs → 248 passed',
+      evidence: ['node tools/selftest.cjs → 248 passed'],
+      unresolved: ['run_code 不存在，process.version 未知'],
+    });
+    assert.equal(blocked.unresolved.length, 1);
+  });
+
+  await check('owner 拒绝文案：候选名单不许把当前成员截掉（2026-12-14 第四轮真机）', async () => {
+    // 现场：报错写「现在能用的是：…」但只列前 8 个 + `…`，本轮在用的 builder-p4 /
+    // tester-p4 / verify-p4 一个都没出现 —— 提示把人引向已经不再使用的旧名字。
+    const tools = await load('tools.js');
+    const thirteen = ['lead', 'builder-probe', 'tester-probe', 'verify-probe', 'builder-probe2',
+      'tester-probe2', 'verify-probe2', 'builder-p3', 'tester-p3', 'verify-p3',
+      'builder-p4', 'tester-p4', 'verify-p4'];
+    const text = tools.formatKnownOwners(thirteen);
+    for (const name of thirteen) assert.ok(text.includes(name), '名单里必须有 ' + name + '：' + text);
+    assert.ok(!text.includes('…'), '13 个不该折叠：' + text);
+    const many = Array.from({ length: 30 }, (_, i) => 'm' + String(i));
+    const folded = tools.formatKnownOwners(many);
+    assert.ok(folded.includes('m0') && folded.includes('m23'), '前 24 个要在：' + folded);
+    assert.ok(!folded.includes('m24'), '第 25 个起才折叠：' + folded);
+    assert.ok(folded.includes('共 30 个'), '折叠时必须给总数：' + folded);
+  });
+
+  await check('呈现档 root registry 必须**同步**挂上（2026-12-14 第四轮真机：每轮首个工具调用 unknown tool）', async () => {
+    // 现场：tester-p4 每轮第一个 pwsh、verify-p4 每轮第一个 run_code 都报 Error: unknown tool "X"，
+    // 原样重试就成功。根因是 ctx.plugin(registry) 走 cordis fiber，setRoot 落在
+    // ToolStep.capture()（dsh-agent-loop:713）之后；execute() 用 === 比对 entry（dsh-tools:837），
+    // 整步判定 UNKNOWN_TOOL。修法：直接调官方 registry 的同步挂载路径。
+    const rt = await load('runtime.js');
+    assert.equal(typeof rt.mountRootRegistryNow, 'function', '同步挂载口必须存在（且被导出以便行为断言）');
+    // native：apply 内部就是 tools.setRoot(new NativeToolRegistry())，必须当场落地。
+    const nativeCalls = [];
+    class NativeReg {}
+    const okNative = rt.mountRootRegistryNow(
+      { tools: { setRoot(reg) { nativeCalls.push(reg); return () => {}; } } },
+      'native', { NativeToolRegistry: NativeReg }, [], [],
+    );
+    assert.equal(okNative, true, 'native 同步挂载必须成功');
+    assert.equal(nativeCalls.length, 1, 'native 必须**当场** setRoot（不能等 fiber）');
+    assert.ok(nativeCalls[0] instanceof NativeReg);
+    // ptc：官方 apply = new PtcToolRegistry(...).mountRoot() → ctx.effect 一路同步到 setRoot。
+    const ptcCalls = [];
+    class PtcReg {
+      constructor(ctx, options) { this.ctx = ctx; this.options = options; }
+      mountRoot() { this.ctx.tools.setRoot(this); return () => {}; }
+    }
+    const okPtc = rt.mountRootRegistryNow(
+      { tools: { setRoot(reg) { ptcCalls.push(reg); return () => {}; } } },
+      'ptc', { PtcToolRegistry: PtcReg }, [], [],
+    );
+    assert.equal(okPtc, true, 'ptc 同步挂载必须成功');
+    assert.equal(ptcCalls.length, 1, 'ptc 必须**当场** setRoot');
+    assert.equal(ptcCalls[0].options.name, 'run_code', 'ptc 的入口名必须是 run_code');
+    assert.equal(ptcCalls[0].options.host, 'bound', 'host 形态要与官方 apply 一致');
+    // 老宿主没有 setRoot → 返回 false，让调用方回落 ctx.plugin（不许静默不挂）。
+    assert.equal(rt.mountRootRegistryNow({ tools: {} }, 'native', { NativeToolRegistry: NativeReg }, [], []), false);
+    // 已有 root（官方每作用域只准一个）→ 同步挂载抛错必须被吞掉并记诊断，绝不打掉队员。
+    const notes = [];
+    const threw = rt.mountRootRegistryNow(
+      { tools: { setRoot() { throw new Error('Only one root tool registry may be installed in each scope'); } } },
+      'native', { NativeToolRegistry: NativeReg }, notes, [],
+    );
+    assert.equal(threw, false, '撞已有 root 时必须返回 false 交给回落');
+    assert.ok(notes.some((note) => note.includes('Only one root')), '失败必须留下诊断：' + notes.join(' | '));
+    // 接线闸门：declareMemberMode 必须**先**试同步挂载，再回落 ctx.plugin。
+    const src = readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
+    const fnStart = src.indexOf('function declareMemberMode(');
+    assert.ok(fnStart >= 0);
+    const fnBody = src.slice(fnStart, src.indexOf('\n}\n', fnStart));
+    const syncAt = fnBody.indexOf('mountRootRegistryNow(');
+    const pluginAt = fnBody.indexOf('scoped.plugin(executor)');
+    assert.ok(syncAt >= 0, 'declareMemberMode 必须调用同步挂载口');
+    assert.ok(pluginAt > syncAt, 'ctx.plugin 只能作为同步挂载失败后的回落');
   });
 
   // ⚠️ 本块必须**自己加载模块**：这个作用域里外层已有一个 `const tools = readFileSync(...)`
@@ -5266,7 +5708,7 @@ function functionBodyOf(source, needle) {
       assert.equal(got.basis, 'relative-cwd', 'cwd=' + JSON.stringify(cwd) + ' 的 basis 必须是 relative-cwd：' + JSON.stringify(got));
     }
     // ② 必须当成绝对基准的（判 exists/missing，不许 unknown）
-    for (const cwd of ['D:/Desktop', 'D:\\Desktop', '\\\\server\\share', '  D:\\Desktop  ']) {
+    for (const cwd of ['D:/work', 'D:\\work', '\\\\server\\share', '  D:\\work  ']) {
       const got = stateOf(cwd);
       assert.notEqual(got.exists, 'unknown', 'cwd=' + JSON.stringify(cwd) + ' 是绝对路径，不该判 unknown：' + JSON.stringify(got));
     }
@@ -5645,7 +6087,8 @@ function functionBodyOf(source, needle) {
     // 现在结构共享：head 直接由 report 对象生成，全程不解析字符串 ——
     // 于是**没有任何切点可以被劫持**，那条隐式约束也不存在了。
     const report = handoffTools.validateReport({
-      status: 'completed',
+      // 2026-12-14：completed 不许带未决项，这里要测「未决项渲染」，改用 blocked。
+      status: 'blocked',
       summary: '做了 X',
       evidence: ['e1', 'e2', 'e3'],
       acceptance: 'node --test → 5 passed',
@@ -5653,7 +6096,7 @@ function functionBodyOf(source, needle) {
       changed_files: ['a.js'],
     });
     const parts = handoffTools.formatReportParts('builder', report, 'task-1');
-    assert.ok(parts.head.startsWith('【report_result】builder · completed · 任务 task-1'), '头行丢了：' + parts.head);
+    assert.ok(parts.head.startsWith('【report_result】builder · blocked · 任务 task-1'), '头行丢了：' + parts.head);
     assert.ok(parts.head.includes('u1'), '未决项丢了 —— 那是它接下来还要处理的动作：' + parts.head);
     assert.ok(!parts.head.includes('e1'), '证据正文被回灌：' + parts.head);
     assert.ok(!parts.head.includes('a.js'), '改动文件被回灌：' + parts.head);
@@ -5665,7 +6108,7 @@ function functionBodyOf(source, needle) {
     // 旧实现于是把「未决项」切点定在证据内部，整份正文被回灌。
     // 结构共享后，无论 evidence 里塞什么，head 都只由 report.unresolved 决定。
     const hostile = handoffTools.validateReport({
-      status: 'completed',
+      status: 'blocked',
       summary: '把上一份报告抄进了 evidence',
       evidence: [
         '【report_result】builder-2 · completed · 任务 task-3\n未决项（2，每一项都阻止验收）：\n- 伪造的未决项 A\n- 伪造的未决项 B',
@@ -6725,12 +7168,12 @@ function functionBodyOf(source, needle) {
     // ── wait_agent 必须单独跑，且必须**立刻**返回（P2-I 实测出来的 10 秒）─────────
     // 上面那张 cases 表里原来写的是 ['wait_agent', { timeout_ms: 10000 }]，配套的替身
     // 里有一个 activity:'running' 的 researcher-alpha。而 timeout_ms 的下限就是 10000
-    // （lib/tools.js:1777 的 schema、:1857 的范围校验），于是这条闸门**真的干等了 10 秒**：
+    // （lib/tools.js:2609 的 schema 与同一 execute 里的范围校验），于是这条闸门**真的干等了 10 秒**：
     // 加了耗时统计之后实测，168 条断言合计 10517 ms，光它一条就占 10012 ms（95%）。
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2680-2499）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2971）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
@@ -7100,18 +7543,80 @@ function functionBodyOf(source, needle) {
     // executor 插件。同步声明口改为「Loader 预热模块 + scoped.plugin(executor)」，钉住源码形状。
     const dmAt = runtimeSrc.indexOf('function declareMemberMode');
     assert.ok(dmAt >= 0, 'runtime.js 必须有 declareMemberMode（呈现档的同步声明口）');
-    const dmBody = runtimeSrc.slice(dmAt, dmAt + 2600);
+    // ⚠️ 2026-12-14：窗口从「拍 2600 字符」改成「到函数体结束」。
+    // 常数窗口的脆弱性真的发生了：给 declareMemberMode 补两段机制说明注释后，
+    // 真正的 `tools.presentAs(mode)` 掉到窗口外（实测偏移 2919 > 2600），于是
+    // 「presentAs 必须在 executor 之后」这条假红 —— 判据没变，是窗口被注释挤破了。
+    // 用 brace 计数切到函数结束，注释再长也不会影响判据。
+    const dmBody = (() => {
+      const start = dmAt;
+      let depth = 0;
+      let opened = false;
+      for (let i = start; i < runtimeSrc.length; i += 1) {
+        const ch = runtimeSrc[i];
+        if (ch === '{') { depth += 1; opened = true; }
+        else if (ch === '}') {
+          depth -= 1;
+          if (opened && depth === 0) return runtimeSrc.slice(start, i + 1);
+        }
+      }
+      return runtimeSrc.slice(start);
+    })();
     // 2026-10-21：ptcRuntime 守卫只对**非 native** 档有意义（native executor 不需要程序运行时；
     // ptc executor 缺 runtime 时永远注册不出 run_code）。断言改成认这个条件。
     assert.ok(/mode !== 'native' && pick\(ctx, 'ptcRuntime'\) === undefined/.test(dmBody),
       'declareMemberMode 必须只在非 native 档探 ptcRuntime（native 装配根本不碰它）');
     // 2026-11-07：声明口=executor 挂载优先，旧宿主（peerDependencies 覆盖区间）回落 presentAs。
+    // ⚠️ 2026-12-14（0.3.0-rc.1）：模块来源从 executorModules 的硬编码包名换成
+    // REGISTRY_PACKAGES 候选表 + executorModules.packageName 记录命中包（新名优先、旧名兜底）。
+    // 判据要守的是「同步挂载 + 模块来自预热缓存」，不是那个变量名怎么写。
     assert.ok(/scoped\.plugin\(executor\)/.test(dmBody) && /executorModules\.(native|ptc)/.test(dmBody),
-      'declareMemberMode 必须经 executorModules 取模块并 scoped.plugin(executor) 同步挂载（0.2.2 呈现档机制）');
+      'declareMemberMode 必须经 executorModules 取模块并 scoped.plugin(executor) 同步挂载');
+    // ⚠️ 2026-12-14 变异实证：第一版写成 `runtimeSrc.includes('tool-registry-native')` ——
+    // 把候选表退回旧名后这条**仍然绿**，因为那串词在 REGISTRY_PACKAGES 上方的注释里就有。
+    // 判据必须从**代码**里把数组抽出来，不能对全文做 includes。
+    const registryTable = (() => {
+      const at = runtimeSrc.indexOf('const REGISTRY_PACKAGES = Object.freeze({');
+      if (at < 0) return null;
+      const end = runtimeSrc.indexOf('});', at);
+      if (end < 0) return null;
+      const body = runtimeSrc.slice(at, end);
+      const grab = (key) => {
+        const m = new RegExp(key + ':\\s*\\[([^\\]]*)\\]', 'u').exec(body);
+        if (m === null) return [];
+        return [...m[1].matchAll(/'([^']+)'/gu)].map((x) => x[1]);
+      };
+      return { native: grab('native'), ptc: grab('ptc') };
+    })();
+    assert.ok(registryTable !== null, 'runtime.js 里找不到 REGISTRY_PACKAGES 候选表（呈现档的模块来源断了）');
+    for (const [mode, pkg] of [['native', 'dsh-tool-registry-native'], ['ptc', 'dsh-tool-registry-ptc']]) {
+      assert.ok(registryTable[mode].some((name) => name.endsWith('/' + pkg)),
+        `REGISTRY_PACKAGES.${mode} 候选里没有 @deepseek-ai/${pkg} —— 0.3，上预热必然落空（实测清单：${registryTable[mode].join(', ')}）`);
+      assert.ok(registryTable[mode].some((name) => name.includes('dsh-tool-executor')),
+        `REGISTRY_PACKAGES.${mode} 丢了 0.2 的 executor 兜底 —— 0.2.x 宿主要重新变成挂不上档`);
+      assert.strictEqual(registryTable[mode][0].endsWith('tool-registry-' + mode), true,
+        `REGISTRY_PACKAGES.${mode} 的顺序错了：新名（tool-registry-*）必须排第一，否则 0.3 会先试一个不存在的包`);
+    }
     const execAt = dmBody.indexOf('scoped.plugin(executor)');
     const legacyAt = dmBody.indexOf('tools.presentAs(mode)');
     assert.ok(execAt >= 0 && legacyAt > execAt,
-      'presentAs 只能是 executor 之后的旧宿主回落 —— 排在前面等于回到已删除的旧机制');
+      'presentAs 只能是 registry/executor 之后的旧宿主回落 —— 排在前面等于回到已删除的旧机制');
+    // ── 2026-12-14：三条新守卫的闸门（变异实证：M8/M9 之前**没有覆盖**）──────────────
+    // ① 0.3 的 PTC registry inject 含 systemPrompt；作用域看不到它时挂上也激活不了。
+    //    去掉这道守卫 → 队员「以为有 run_code」而实际永远拿不到（静默失效）。
+    assert.ok(dmBody.includes('isRegistry') && dmBody.includes('systemPrompt === undefined'),
+      'declareMemberMode 缺「PTC registry 需要 systemPrompt」这道守卫：0.3 上会挂一个永远不激活的空壳');
+    // ② memberSessionStarted 必须认 0.3 的 agentPresetSelectable === started。
+    //    缺它 → 0.3 上「已开播」被判成 false → 去钉 persona、去换预设，全被官方 locked 拒掉。
+    const startedAt = runtimeSrc.indexOf('function memberSessionStarted');
+    assert.ok(startedAt >= 0, 'runtime.js 必须有 memberSessionStarted');
+    const startedBody = runtimeSrc.slice(startedAt, runtimeSrc.indexOf('\n}', startedAt) + 2);
+    assert.ok(startedBody.includes('agentPresetSelectable'),
+      'memberSessionStarted 没读 agentPresetSelectable 投影 —— 0.3 上开播判据失效（锁定分支会假红）');
+    assert.ok(/return selectable === 'started'/u.test(startedBody),
+      'memberSessionStarted 没把 agentPresetSelectable === started 当成开播信号');
+    assert.ok(/boundary\.openTurnStartSeq !== null \|\| boundary\.lastTurn > 0/u.test(startedBody),
+      'memberSessionStarted 丢了 0.2 的 turnBoundary 判据 —— 旧宿主上锁定分支会失效');
     assert.ok(/双路声明口|旧宿主回落/.test(dmBody),
       '双路声明口必须有注释说明（0.2.2 executor 首选 / 0.2.0-0.2.1 presentAs 回落）');
     // 关掉批量 = 明确挂 native（2026-10-21 第二次修正：不再是「沿用预设」。
@@ -7244,12 +7749,22 @@ function functionBodyOf(source, needle) {
     const rtForModel = runtimeSrc;
     const ioAt = rtForModel.indexOf('function installRouteOverride');
     assert.ok(ioAt >= 0, 'runtime.js 必须有 installRouteOverride');
-    const ioBody = rtForModel.slice(ioAt, ioAt + 3600);
+    const ioEnd = rtForModel.indexOf('\n}\n', ioAt);
+    const ioBody = rtForModel.slice(ioAt, ioEnd > ioAt ? ioEnd : ioAt + 8000);
     assert.ok(ioBody.includes('noteAppliedRoute(agent.id,'), 'installRouteOverride 必须经唯一写入点记路由（不许散写 appliedRoutes.set）');
-    assert.ok(ioBody.indexOf('noteAppliedRoute(agent.id,') < ioBody.indexOf('return override;'),
+    const recordAt = ioBody.indexOf('noteAppliedRoute(agent.id,');
+    const retAt = ioBody.indexOf('return override;');
+    assert.ok(retAt >= 0, 'installRouteOverride 里找不到 return override（判据要更新）');
+    assert.ok(recordAt < retAt,
       '记账必须在 return override 之前、且在覆盖真的合进请求对象之后（catch 分支里不许记 = 宁缺毋滥）');
     assert.ok(!/catch[\s\S]{0,240}noteAppliedRoute/.test(ioBody),
       'catch 分支（覆盖失败退回原配置）里不许记路由：记了就是把没用上的东西报成用过');
+    // 2026-12-14 第三轮真机 P5：新宿主（有 agent.model）上不许再注册 agent/request 的覆盖监听器 ——
+    // 官方步进准备已经固定 selection，旧监听器再提角色路由会让官方 :1011 直接抛错整轮作废。
+    assert.ok(/if \(modelApi === undefined\) try \{/.test(ioBody),
+      '渠道 B（agent/request）必须只在 modelApi === undefined（旧宿主）时注册');
+    assert.ok(/if \(settled !== undefined\) \{[\s\S]{0,300}noteAppliedRoute\(agent\.id, settled\)/.test(ioBody),
+      '新宿主上路由账本必须改由 agent/pre-step 的 model.select 那一支记（否则 list_agents 的 model 退回继承值）');
     assert.ok(/export function noteAppliedRoute\(agentId, route\)/.test(rtForModel), '必须有唯一写入点 noteAppliedRoute');
     assert.ok(/export function clearAppliedRoute\(agentId\)/.test(rtForModel), '必须有唯一作废点 clearAppliedRoute');
     assert.ok(!/function installRouteOverride[\s\S]{0,3000}appliedRoutes\.set/.test(rtForModel),
@@ -8614,6 +9129,234 @@ function functionBodyOf(source, needle) {
       throw error;
     }
   }
+
+
+  // ── P2 领域层最小增量（2026-12-14，审计稿 §4.3）──────────────────────────────
+  // 这三条都是**新代码**，不立闸门就等于「写完了没人验」。
+  // 判据只看对外行为：结论的独立性、重复投递的语义、归属的拒绝。
+  // 用 async IIFE 包住：check 是 async 的，但外层这一层是普通块，裸 await 会 SyntaxError。
+  await (async () => {
+    const runtime = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'runtime.js')).href);
+
+    await check('Verifier：报告判定必须由**别人**下，作者自证只能落成 self-claimed', () => {
+      const entry = runtime.recordReport('gate-builder', {
+        status: 'completed', summary: 's', acceptance: 'npm test 12/12',
+        evidence: ['e'], unresolved: [], changedFiles: [],
+      }, 'gate-task');
+      assert.equal(entry.verdict, undefined, '刚交上来的报告不该自带判定');
+      // 自证：调用方说 accepted，落下来必须是 self-claimed，且 requested 如实保留。
+      const self = runtime.verdictReport('gate-builder', { by: 'gate-builder', state: 'accepted' });
+      assert.equal(self.ok, true);
+      assert.equal(self.entry.verdict.state, 'self-claimed', '作者自己判 accepted 必须被降级');
+      assert.equal(self.entry.verdict.requested, 'accepted', '要保留 requested，面板才看得出被降级');
+      assert.equal(self.entry.verdict.independent, false);
+      // 他人判定：采纳。
+      const other = runtime.verdictReport('gate-task', { by: 'gate-verify', state: 'accepted' });
+      assert.equal(other.entry.verdict.state, 'accepted', '非作者的判定应当被采纳');
+      assert.equal(other.entry.verdict.independent, true);
+      // rejected 必须带理由（否则对队员不可执行）。
+      assert.equal(runtime.verdictReport('gate-task', { by: 'gate-verify', state: 'rejected' }).ok, false);
+      assert.equal(runtime.verdictReport('gate-task', { by: 'gate-verify', state: 'rejected', reason: '2 条是 skip' }).ok, true);
+      // 非法值与找不到目标都必须明确失败，不许静默。
+      assert.equal(runtime.verdictReport('gate-task', { by: 'v', state: 'pending' }).ok, false);
+      assert.equal(runtime.verdictReport('gate-task', { by: 'v', state: 'whatever' }).ok, false);
+      assert.equal(runtime.verdictReport('nobody-here', { by: 'v', state: 'accepted' }).ok, false);
+    });
+
+    await check('同一名队员的安装回执只记一次（2026-12-14 第五轮真机：34 条 notes 里 20 条是重复）', async () => {
+      // 现场：官方在 turn 边界重建队员作用域 → agent/disposed + 重新 installMember 会把
+      // 「呈现档已挂 / 批量调用 / 新 turn 开始时工具面不在」原样再写一遍；实测一轮里
+      // 34 条 notes 有 20 条是同一名队员的三行回执重复 4 次，真正要看的信息被挤到最后。
+      const runtimeMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'runtime.js')).href);
+      assert.equal(typeof runtimeMod.recordMemberNoteOnce, 'function', 'recordMemberNoteOnce 必须导出以便行为断言');
+      const before = runtimeMod.notes().length;
+      const id = 'gate-dedupe-' + String(Date.now());
+      const line = 'gate-dedupe 队员 —— 原生档已在本层同步挂 native root registry';
+      assert.equal(runtimeMod.recordMemberNoteOnce(id, line), true, '第一次必须真的写进去');
+      assert.equal(runtimeMod.recordMemberNoteOnce(id, line), false, '第二次必须被认成重复并跳过');
+      assert.equal(runtimeMod.recordMemberNoteOnce(id, line), false);
+      assert.equal(runtimeMod.notes().length, before + 1, '三次只许落一条');
+      // 装档真的变了（原文不同）→ 仍然要记：去重的是重复，不是变化。
+      const changed = 'gate-dedupe 队员 —— 纯 PTC 档已在本层同步挂 ptc root registry';
+      assert.equal(runtimeMod.recordMemberNoteOnce(id, changed), true, '原文变了必须照记');
+      assert.equal(runtimeMod.notes().length, before + 2);
+      // 不同队员的同一条原文互不影响（按 agent id 分桶）。
+      const other = 'gate-dedupe-other-' + String(Date.now());
+      assert.equal(runtimeMod.recordMemberNoteOnce(other, line), true, '另一名队员的同一条必须照记');
+      assert.equal(runtimeMod.notes().length, before + 3);
+    });
+
+    await check('自证不许覆盖已有的独立判定（2026-12-14 第五轮真机 session-d710ceb7）', () => {
+      // 现场：tester-p5 把 builder-p5 的 task-4 判 rejected（independent:true）；
+      // 随后 builder-p5 自己交了一份带 verdict{state:accepted} 的报告 → 落成 self-claimed，
+      // 而它写在最新一条记录上，状态文件最后一句话因此变成「task-4 → self-claimed」——
+      // 独立否决看起来被推翻了，实际什么都没被复核。
+      const entry = runtime.recordReport('gate-author', {
+        status: 'blocked', summary: 's', acceptance: 'npm test 12/12',
+        evidence: ['e'], unresolved: ['还有一条'], changedFiles: [],
+      }, 'gate-order');
+      assert.equal(runtime.verdictReport('gate-order', { by: 'gate-verifier', state: 'rejected', reason: '证据不支持结论' }).ok, true);
+      assert.equal(entry.verdict.state, 'rejected');
+      // 作者自证：必须被**拒绝落账**，而不是悄悄盖掉别人的结论。
+      const selfTry = runtime.verdictReport('gate-order', { by: 'gate-author', state: 'accepted' });
+      assert.equal(selfTry.ok, false, '作者自证不能改写独立判定');
+      assert.ok(/独立判定/u.test(String(selfTry.error)), '错误正文要说明为什么被拒：' + String(selfTry.error));
+      assert.equal(entry.verdict.state, 'rejected', '独立判定的状态必须原样保留');
+      assert.equal(entry.verdict.by, 'gate-verifier');
+      // 别人仍可改判（复核者后来收到新证据是正常行为）。
+      assert.equal(runtime.verdictReport('gate-order', { by: 'gate-verifier2', state: 'accepted' }).ok, true);
+      assert.equal(entry.verdict.state, 'accepted');
+    });
+
+  await check('unresolved 里「无 / 无。备注…」是自报为空，不许当成阻止验收的未决项（2026-12-14 第五轮真机）', async () => {
+    // 现场：builder-p5 提交 unresolved: ["无。备注（非阻塞）：最初要求的 run_code 工具在本会话
+    // 工具表中仍不存在，本次结果来自 Lead 批准的替代执行面 pwsh"] —— 它自报为空 + 一句非阻塞备注，
+    // 却被「completed 不许带未决项」当成 1 条阻止验收的未决项拒了，只能再交一次整条删掉，
+    // 连带把那条有用的备注也删了。
+    const toolsMod = await load('tools.js');
+    const ok = toolsMod.validateReport({
+      status: 'completed',
+      summary: '按 Lead 指定在 pwsh 里跑了验收命令',
+      acceptance: 'node -e "console.log(1+1)" → 2，EXITCODE=0',
+      evidence: ['node -e "console.log(1+1)" → 2'],
+      unresolved: ['无。备注（非阻塞）：run_code 在本会话不存在，本次结果来自 Lead 批准的 pwsh'],
+    });
+    assert.equal(ok.unresolved.length, 0, '自报为空的那条不该算未决项：' + JSON.stringify(ok.unresolved));
+    // 各种自报空的写法都要认。
+    for (const empty of ['无', '无。', '无，', 'None', 'none.', 'N/A', '不适用', '无（全部满足）']) {
+      assert.equal(toolsMod.validateReport({
+        status: 'completed', summary: 's', evidence: ['e'], acceptance: 'npm test 12/12', unresolved: [empty],
+      }).unresolved.length, 0, '「' + empty + '」应视为自报为空');
+    }
+    // 负对照：真实未决项不许被这条判据抹掉（宁可误报也不能放过）。
+    for (const real of ['无风险：还没有跑回归', '无误：只是没验边界', 'run_code 不存在，无法取得 stdout']) {
+      assert.throws(() => toolsMod.validateReport({
+        status: 'completed', summary: 's', evidence: ['e'], acceptance: 'npm test 12/12', unresolved: [real],
+      }), /未决项/u, '「' + real + '」是真未决项，必须仍然拦');
+    }
+  });
+
+    await check('删掉未决项不等于解决它：要留下显式诊断（2026-12-14 第五轮真机）', async () => {
+      // 现场：builder-p5 的报告因 unresolved 里写着「run_code 不存在」被拒，
+      // 下一次把这一行删掉就通过了 —— 事实一条没变。
+      const toolsMod = await load('tools.js');
+      assert.equal(typeof toolsMod.unresolvedDropNote, 'function', 'unresolvedDropNote 必须存在');
+      const previous = { unresolved: ['run_code 不存在，无法取得真实 stdout'], evidence: [], acceptance: '' };
+      // ① 删掉且没有任何解决痕迹 → 必须出声。
+      const note = toolsMod.unresolvedDropNote(previous, {
+        unresolved: [], evidence: ['node -e "1+1" => 2'], acceptance: '2',
+      });
+      assert.equal(typeof note, 'string', '删掉未决项必须留下诊断');
+      assert.ok(/删掉/u.test(note), '诊断要说清是删掉的：' + String(note));
+      // ② 报告里出现了那条未决项的关键片段（说明是解决了，不是删了）→ 不出声。
+      assert.equal(toolsMod.unresolvedDropNote(previous, {
+        unresolved: [],
+        evidence: ['已授权改用 pwsh：run_code 不存在，无法取得真实 stdout 这一点由 pwsh 替代'],
+        acceptance: '2',
+      }), undefined);
+      // ③ 本次仍有未决项（没删）→ 不出声。
+      assert.equal(toolsMod.unresolvedDropNote(previous, { unresolved: ['另一条'], evidence: ['e'], acceptance: 'a' }), undefined);
+      // ④ 上一次没被拒过 → 无从比较，不出声（不许凭空指控）。
+      assert.equal(toolsMod.unresolvedDropNote(undefined, { unresolved: [], evidence: [], acceptance: 'a' }), undefined);
+      assert.equal(toolsMod.unresolvedDropNote({ unresolved: [] }, { unresolved: [], evidence: [], acceptance: 'a' }), undefined);
+    });
+
+    const teamApi = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'team-api.js')).href);
+
+    // 先在外层把三次投递跑完（check 的回调是同步的，里面不能 await）。
+    let calls = 0;
+      const mkSub = (mode) => ({
+        rootOf: () => ({ id: 'root' }),
+        resolveName: async () => 'child-1',
+        sendMessage: async () => {
+          calls += 1;
+          if (mode === 'timeout') { const e = new Error('socket timeout'); e.name = 'AbortError'; throw e; }
+          if (mode === 'deny') throw new Error('UNAUTHORIZED: not in tree');
+          return 'mid-' + calls;
+        },
+      });
+      const base = { caller: { id: 'lead' }, target: 'child-1', content: [{ type: 'text', text: 'x' }] };
+
+      // ⚠️ 这里**不许**裸用 assert.rejects：它一旦失败会把整个自测进程打崩（
+      // 2026-12-14 变异测试实证：把幂等台账改成恒失效后，结果是进程崩溃而不是一条 FAIL），
+      // 于是「哪条闸门红了」这个信息直接丢掉。改成把结局收进变量，由下面的 check 断言。
+      const settle = async (fn) => {
+        try { return { ok: true, value: await fn() }; }
+        catch (error) { return { ok: false, error }; }
+      };
+
+      teamApi.resetDeliveryLedger(); calls = 0;
+      const first = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('ok'), idempotencyKey: 'g1' }));
+      const again = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('ok'), idempotencyKey: 'g1' }));
+      const sentCalls = calls;
+
+      teamApi.resetDeliveryLedger(); calls = 0;
+      const timeoutFirst = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('timeout'), idempotencyKey: 'g2' }));
+      const timeoutAgain = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('ok'), idempotencyKey: 'g2' }));
+      const timeoutCalls = calls;
+
+      teamApi.resetDeliveryLedger(); calls = 0;
+      const denyFirst = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('deny'), idempotencyKey: 'g3' }));
+      const denyAgain = await settle(() => teamApi.sendMessageOnce({ ...base, subagents: mkSub('ok'), idempotencyKey: 'g3' }));
+      const denyCalls = calls;
+
+      await check('幂等投递：成功不重发；超时后不重发并明确 DELIVERY_UNKNOWN；业务拒绝记为明确失败', () => {
+        assert.equal(first.ok, true, '第一次投递应当成功');
+        assert.equal(sentCalls, 1, '同一幂等键只许真发一次');
+        assert.equal(again.ok, true, '同键第二次必须回放而不是报错');
+        assert.equal(again.value.replayed, true);
+        assert.equal(first.value.messageId, again.value.messageId, '回放必须给出同一个 messageId');
+        assert.equal(timeoutFirst.ok, false, '超时必须失败');
+        assert.equal(timeoutCalls, 1, '超时后同一键不许重发');
+        assert.equal(timeoutAgain.ok, false, '超时后同键再来必须**拒绝**，不许悄悄重发');
+        assert.equal(timeoutAgain.error?.code, 'DELIVERY_UNKNOWN', '「不知道到没到」必须有独立错误码，不许伪装成失败或成功');
+        assert.equal(denyFirst.ok, false, '业务拒绝必须失败');
+        assert.equal(denyCalls, 1, '明确的业务拒绝也不许悄悄重发');
+        assert.match(String(denyAgain.error?.message ?? ''), /明确失败/u);
+      });
+    // ── Ticket.owner 强校验：注入一个假的域服务，直接调内部函数（同一份源码）────────
+    await check('Ticket.owner：指向名册里不存在的名字必须**事前**拒绝（不是事后标注孤儿）', async () => {
+      const src = readFileSync(path.join(__dirname, '..', 'lib', 'tools.js'), 'utf8');
+      // 必须连 `async ` 一起抓：只 indexOf('function ownerRejection(') 会把 async 前缀切掉，
+      // 拼出来的函数体里有 `await` 却没有 async —— 报「await is only valid in async functions」。
+      const start = src.indexOf('async function ownerRejection(');
+      assert.ok(start >= 0, 'lib/tools.js 必须有 async ownerRejection（归属强校验）');
+      const end = src.indexOf(String.fromCharCode(10) + '}' + String.fromCharCode(10), start) + 3;
+      const body = src.slice(start, end);
+      // 2026-12-14：候选名单的折叠规则抽成了 formatKnownOwners（可被逐字断言）。
+      // 这里是「同一份源码」注入测试，必须把它一起注入，否则 ownerRejection 里会 ReferenceError。
+      const helperStart = src.indexOf('export function formatKnownOwners(');
+      assert.ok(helperStart >= 0, 'lib/tools.js 必须有 formatKnownOwners');
+      const helperEnd = src.indexOf(String.fromCharCode(10) + '}' + String.fromCharCode(10), helperStart) + 3;
+      const helperBody = src.slice(helperStart, helperEnd).replace('export function', 'function');
+      const safeMembership = (team, caller) => team?.memberOf?.(caller);
+      // ⚠️ 2026-12-14：名册读取已改为**唯一入口** readMemberRows（0.3 的 agentTeams 没有
+      // listMembers，成员面在 ctx.subagents；见 lib/tools.js 那段注释）。所以这里注入
+      // readMemberRows，而不是继续伪装成一个带 listMembers 的 agentTeams —— 上一版正是
+      // 因为替身自己有 listMembers，替身的形状比真宿主宽，于是 7 条断言全绿而真机上
+      // owner 校验**从来没生效过**。
+      const make = (rows) => {
+        const readMemberRows = async () => rows;
+        return new Function('safeMembership', 'readMemberRows', helperBody + body + '; return ownerRejection;')(safeMembership, readMemberRows);
+      };
+      const rows = [{ name: 'lead', id: 'lead' }, { name: 'builder-1', id: 'sess-1' }];
+      const fn = make(rows);
+      const team = { memberOf: () => ({ name: 'lead' }) };
+      const d = [];
+      assert.equal(await fn(team, {}, 'builder-1', d), undefined, '名册里的名字必须放行');
+      const rejected = await fn(team, {}, 'ghost-9', d);
+      assert.equal(typeof rejected, 'string', '名册外的名字必须被拒');
+      assert.ok(rejected.includes('builder-1'), '拒绝文案必须给出可用名单（否则队员只能瞎猜）');
+      // 四种合法放行：不校验 ≠ 放松，是「无从校验 / 不该校验」。
+      assert.equal(await fn(team, {}, '', d), undefined, '空 owner = 取消指派，必须放行');
+      assert.equal(await fn(team, {}, 'lead', d), undefined, 'claim 自己必须放行');
+      assert.equal(await fn(team, {}, 'a1b2c3d4-0000-1111', d), undefined, '会话 id 必须放行（rc.3 reassign 收的就是 id）');
+      const broken = make(undefined);
+      const d2 = [];
+      assert.equal(await broken(team, {}, 'ghost', d2), undefined, '名册读不到时必须放行（不能因为查不到就拒绝干活）');
+      assert.equal(d2.length, 1, '但放行必须留痕，说明「不是不校验，是无从校验」');
+    });
+  })();
 
   if (tools !== undefined) await check('report_result：completed 必须带证据，未决项/长度上限被强制', () => {
     assert.throws(() => tools.validateReport({ status: 'completed', summary: '做完了' }), /evidence/u);

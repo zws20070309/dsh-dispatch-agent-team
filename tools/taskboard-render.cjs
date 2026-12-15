@@ -299,16 +299,47 @@ check('每条任务的 id 都上墙', tasks.every((t) => ids.includes(t.id)), id
 const subs = all.filter((n) => n.className === 'sj').map((n) => n.textContent);
 check('每条任务的 subject 都上墙', tasks.every((t) => subs.includes(t.subject.trim())), subs.slice(0, 3).join(' | '));
 const owners = all.filter((n) => n.className === 'ow' || n.className === 'ow none').map((n) => n.textContent);
-check('归属显示成 @名字', tasks.every((t) => owners.includes('@' + t.ownerName)), owners.join(','));
+// 归属：有 ownerName 的任务必须显示成「@名字」；没有命名的必须是「未认领」那一刻的文案。
+// ⚠️ 2026-12-14 修正：真机 fixture 里确实存在**没有主人**的任务（未认领），
+// 旧断言对全部任务都要求 '@名字'，于是空归属那条必然红 —— 判据写错了，不是实现错了。
+// 现在两条都钉：有主的逐个对得上，无主的必须落到 unowned 文案。
+const unownedText = wsText('wsTasksUnowned');
+check('归属显示成 @名字（无主的显示未认领）', tasks.every((t) => {
+  const want = typeof t.ownerName === 'string' && t.ownerName !== '' ? '@' + t.ownerName : unownedText;
+  return owners.some((text) => text === want || text.indexOf(want) >= 0);
+}), owners.join(','));
 const st = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('st '));
 check('每条都有状态徽章', st.length === tasks.length, String(st.length));
 const groups = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('grp')).map((n) => n.textContent);
 check('分组标题按「活 → 已完成」出现', groups[0] !== undefined && groups[0].indexOf('已完成') >= 0, JSON.stringify(groups));
 check('标题行给出总数', all.some((n) => n.className === 'cnt' && n.textContent === String(tasks.length)),
   JSON.stringify(all.filter((n) => n.className === 'cnt').map((n) => n.textContent)));
+// 四态计数：真实数据里 completed 与 deleted 都有，所以旧断言「已完成 = 任务总数」必然红。
+// 判据改成「徽标里的每个数字都等于真实分组计数，且没有多余/缺失的态」。
+const toneCount = new Map();
+for (const t of tasks) { const tone = typeof t.status === 'string' ? t.status : 'pending'; toneCount.set(tone, (toneCount.get(tone) ?? 0) + 1); }
 check('四态计数与真实数据一致',
-  all.some((n) => n.className === 'sum' && n.textContent.indexOf('已完成 ' + tasks.length) >= 0),
-  JSON.stringify(all.filter((n) => n.className === 'sum').map((n) => n.textContent)));
+  all.some((n) => {
+    if (n.className !== 'sum') return false;
+    const text = String(n.textContent ?? '');
+    const seen = new Map();
+    for (const part of text.split(' · ')) {
+      const m = /^(.*?)\s+(\d+)$/u.exec(part.trim());
+      if (m === null) continue;
+      seen.set(m[1], Number(m[2]));
+    }
+    const shown = [...seen.values()].reduce((a, b) => a + b, 0);
+    if (shown !== tasks.length) return false;
+    return [...toneCount.entries()].every(([tone, count]) => {
+      if (count === 0) return true;
+      const label = wsText({
+        completed: 'wsTaskCompleted', in_progress: 'wsTaskInProgress',
+        pending: 'wsTaskPending', deleted: 'wsTaskDeleted',
+      }[tone] ?? 'wsTaskPending');
+      return seen.get(label) === count;
+    });
+  }),
+  JSON.stringify(all.filter((n) => n.className === 'sum').map((n) => n.textContent)) + ' / 真实 ' + JSON.stringify([...toneCount.entries()]));
 
 // 展开：点第一条卡 → 出现 .dt 正文；再点一次收起。
 const firstCard = cards[0];
@@ -323,7 +354,11 @@ check('再点一次收起', walk(host).filter((n) => typeof n.className === 'str
 
 // 归属按钮 → 打开抽屉
 const owBtns = walk(host).filter((n) => n.className === 'ow' && n.tag === 'button');
-check('归属是 button（可点）', owBtns.length === tasks.length, String(owBtns.length));
+// ⚠️ 2026-12-14 修正：无主任务按设计渲染成 span（不给死按钮），
+// 旧断言要求 button 数 === 任务数，于是有未认领任务时必然红。
+// 判据改成「有归属的任务都渲染成可点的 button」。
+const ownedCount = tasks.filter((t) => typeof t.ownerName === 'string' && t.ownerName !== '').length;
+check('归属是 button（可点；无主的按设计是纯文本）', owBtns.length === ownedCount, String(owBtns.length) + ' / 有主 ' + ownedCount);
 if (owBtns.length > 0) { click(owBtns[0]); check('点 @名字 打开该队员的抽屉', opened.length === 1, JSON.stringify(opened)); }
 
 // 收起整栏

@@ -101,7 +101,7 @@
 |---|---|
 | 本插件源码 'lib/*.js' 里搜 '更多操作' / '自定义注入' | **0 命中** |
 | 装机副本 '~/.dsh/plugins/dsh-dispatch-agent-team/lib/*.js' 同上 | **0 命中** |
-| 全机源码（'D:\\Desktop\\插件' + 'D:\\Desktop' + '~/.dsh/plugins'，限深 3、跳过 node_modules，扫 3,539 个文件） | '自定义注入提示词' 只出现在 **'D:\\Desktop\\插件\\_tmp\\oc-plan-v1.3.md'**（一份计划文档） |
+| 全机源码（`<插件源码目录>` + `<用户桌面>` + `~/.dsh/plugins`，限深 3、跳过 node_modules，扫 3,539 个文件） | '自定义注入提示词' 只出现在 **`<插件源码目录>/_tmp/oc-plan-v1.3.md`**（一份计划文档） |
 | 官方 'app.asar'（21,722 个条目）里搜同两串 | '更多操作' 命中 6 个官方 bundle（其中 'conversation/lib/client.js' 的键是 'header.more'，由 'renderFactorySlot(\'contextMenu.button\', …)' 渲染）；'自定义注入' **0 命中** |
 | 该标题的归属 | **超频模式 v1.3**（'~/.dsh/plugins/dsh-overclock-mode'），它的设置页 id 是 'overclock'、槽位 'settings.section'、order 60（'client.js:1704-1723' 逐字） |
 

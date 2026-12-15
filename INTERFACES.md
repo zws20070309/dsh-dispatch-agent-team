@@ -330,7 +330,7 @@ export function wakeInstruction(name, note); // 是 wake_teammate 发给队员�
 > 每个队员省 8~19 字符（scout 8、frontier-auditor 19，平均 12），12 个角色合计 143 字符。
 > 这是**补完一次迁移**，不是新方向：勘误表 §0.1 第 11 条记着「identity prefix 照抄官方英文」
 > 早被整体替换成中文 `teammateBrief`，那个 ` / labelEn` 尾巴是那次留下的化石。
-> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:3544` 的 `role.labelEn`），字段契约见 §1 的 ROLES 行；
+> `labelEn` **字段保留**：配置页角色行仍用它给人显示英文名（`lib/client.js:3563` 的 `role.labelEn`），字段契约见 §1 的 ROLES 行；
 > 删的只是「进模型读的那半」。
 > selftest 有一条专项闸门钉住「简报里不许出现任何 labelEn」并同时兜住角色区分
 > （12 份简报必须互不相同 + 中文 label 不许重名），删错一侧会当场红。
@@ -355,9 +355,13 @@ export async function listModelCatalog(ctx);     // -> {groups:[{id,name,models:
 export async function listTeammatePresets(ctx);  // 2026-10-15：-> {presets:[{id,name,available,reason,detail?}], notes:string[]}
                                                  //    白名单三个 id 乘 注册表现状：现读 agentPresets.list() 并筛掉 broken（与官方选择器同源），
                                                  //    只发事实（reason = not-registered / broken / 空），句子由页面拼；永不抛错。
-export async function warmExecutorModules(ctx);  // 2026-11-07：-> Promise<void>；激活期（lib/index.js apply 第 0 步）经宿主
-                                                 //    loader.import 预热 @deepseek-ai/dsh-tool-executor-{native,ptc} 两个模块
-                                                 //    （0.2.2-rc.1 呈现档=按作用域挂 executor，两包只在 asar 闭包里）。
+export async function warmExecutorModules(ctx);  // 2026-12-14：-> Promise<void>；激活期（lib/index.js apply 第 0 步）
+                                                 //    经宿主 loader.import 预热呈现档模块，**按候选表逐个试**：
+                                                 //      REGISTRY_PACKAGES.native = [dsh-tool-registry-native, dsh-tool-executor-native]
+                                                 //      REGISTRY_PACKAGES.ptc    = [dsh-tool-registry-ptc,    dsh-tool-executor-ptc]
+                                                 //    顺序 = 新名优先、旧名兜底（两代包**不同时存在**：0.3 的 asar 里
+                                                 //    tool-executor-* 零命中，0.2.2 里没有 tool-registry-*）。
+                                                 //    命中的包名记进 executorModules.packageName 与诊断（registry=/executor= 可见）。
                                                  //    永不抛错：失败只记诊断并留空槽位，declareMemberMode 走诚实降级路。
 export async function preflightRoute(ctx, route);// -> {ok:boolean, route, diagnostics:string[]}
                                                  //    有 reasoningEffort 但该模型未广告 / 不在列表里 => 丢掉该字段并记 diagnostics，
@@ -409,6 +413,12 @@ export function markReportDelivered(entry, delivered);
                                             // 投递**之后**补写该记录的 delivered：
                                             //   插件页记录与 Lead 邮箱是两套口径，不补写就会出现
                                             //   「页面显示已交报告、Lead 从未收到」（2026-10-05 审查 §1-⑤）
+export function verdictReport(target, verdict);
+                                            // 给一份已交付的报告写质量判定（Verifier）。
+                                            //   target = 报告作者名或任务 id；verdict = {by, state, reason?}
+                                            //   **独立性是算出来的**：by 与报告作者同名 → 一律落 self-claimed，
+                                            //   传什么都改不了（requested 保留原请求，便于面板显示「被降级」）。
+                                            //   调用方是 lib/tools.js 的 report_result（by 取调用者名，不取模型自述）。
 export function truncatedMemberIds();      // -> Set<agentId>；上一轮撞输出上限且未交付的队员（list_agents 标注用）
 export function retriedMemberIds();         // -> Map<agentId, 摘要>；最近一次 llm/retry 的记录（list_agents 标注用）
 export function appliedMemberRoutes();      // -> Map<agentId, {provider?, model?, reasoningEffort?}>；该队员
@@ -860,9 +870,13 @@ Lead 与用户主会话一个字节都没改。
    （`:2970-2978` 的 `visible` 对 own 层无条件放行）、guard 管执行（`:2928-2936`，执行前判定）。
    要让工具清单里也不出现只能改宿主渲染，不在本包范围；本包保证的是**调不动**，不是**看不见**。
 
-### 3.7 队员的批量调用档（both，2026-10-15 用户选路径 1）
+### 3.7 队员的批量调用档（native / ptc 两档，2026-12-14 按 0.3.0-rc.1 重写）
 
-官方把「工具怎么呈现给模型」做成**三档**，本插件只在队员自己的作用域上换这一档，不开新预设、不改任何官方文件。
+> ⚠️ **`both` 档已不存在**（0.2.1-rc.2 起官方收窄，0.2.2-rc.1 连 `mode` 字段都删了）。
+> 下表中 both 一行与「三档」的说法是 2026-10-21 之前的旧口径，保留只为追溯；
+> 现行实现只有 native / ptc 两档，且载体在三代里换了三次（presentAs → executor → registry）。
+
+官方把「工具怎么呈现给模型」做成**两档**（native / ptc；both 已删），本插件只在队员自己的作用域上换这一档，不开新预设、不改任何官方文件。
 
 | 档 | 送给模型的工具 | 直调别的工具 | run_code | PTC_ONLY 那句提示词 |
 |---|---|---|---|---|
@@ -870,12 +884,16 @@ Lead 与用户主会话一个字节都没改。
 | ptc | 只有 run_code | **报 unknown tool** | 有 | 有 |
 | both | 全部 **+** run_code | 可 | 有 | 无 |
 
-证据（本轮实读 asar，路径都是 dsh-tools/lib/index.js）：三档的 Config 在 :2665-2672；
-wireSchemas 的三个分支在 :2831-2848（ptc 是 schemas.filter(name === RUN_CODE_NAME)，
-both 是 knownNames: [...view.knownNames, RUN_CODE_NAME]）；run_code 只在非 native 时注入（:2979）；
-报错抛出点 :3185、判据 collapses() :3099-3100（**只有 ptc 档会折叠直调**）；
-PTC_ONLY_INSTRUCTION :2517 且 both 渲染为空（:2725 官方注释原话
-「both renders empty: native calls do execute there, so the rule is false」）。
+证据（**2026-12-14 对 0.3.0-rc.1 asar 实读**，路径都已按新版本重核）：
+* 0.3 的载体是 `ctx.tools.setRoot(registry)`（dsh-tools/lib/index.js:717），每作用域只准一个 root
+  （:721 "Only one root tool registry may be installed in each scope"），选择沿 `scopeChainOf` 最近一层赢（:759）。
+* `getAll(scope)` = `resolveToolList(selectRoot(scope).getAll(scope))`（:673-675）—— 这是**模型能直呼**的名单。
+* PTC registry 的程序内绑定在 `bindings(scope)`（dsh-tool-registry-ptc/lib/index.js:1324），
+  `getAll()` 只返回 run_code 那一个 entry（:1313）。
+* `PTC_ONLY_INSTRUCTION` 改成**条件渲染**：`text: ({toolStep}) => declaredBy(toolStep) ? … : ''`
+  （同文件 mountRoot）。0.2 的 executor 是无条件写入 —— 这是两代行为差异，测试夹具必须给 toolStep。
+* 0.2 时代的旧锚点（Config 在 :2665、wireSchemas :2831-2848、collapses() :3099、PTC_ONLY :2517）
+  **在 0.3 里已全部不存在**，留给历史对照。
 
 **三条规则**：
 
@@ -887,12 +905,17 @@ PTC_ONLY_INSTRUCTION :2517 且 both 渲染为空（:2725 官方注释原话
    白跑一轮再自我更正；而 scout-ops（本包同步声明 both 在自己那层）是 both(77)→both(79) 稳定。
    现在这一支在预设是 ptc 时**同步** presentAs('ptc')（declareMemberMode，与 both 支完全对称、
    同样先探 ptcRuntime），standard 等原生档仍然什么都不做（那本来就是继承来的档，没有时序要抢）。
-2. **声明在队员自己那一层**：agent.ctx.tools.presentAs('both')（:2810）。它压得住预设那层的 ptc，
-   依据是 modeFor 从作用域链**尾部**往前取第一个声明（:2767-2774）+ chainLayers 的顺序
-   「farthest ancestor first and the exact scope last」（dsh-scope/lib/index.js:155-169）。
+2. **声明在队员自己那一层**：`declareMemberMode` 在 `agent.ctx` 上同步 `scoped.plugin(registryModule)`
+   （0.2.2 是 executor 模块；0.3.0-rc.1 是 root registry 模块）。它压得住预设那层带来的档，
+   依据是 `selectBaseRoot/selectExecutor` 都沿 `scopeChainOf` 取**最近一层**
+   （0.3: dsh-tools/lib/index.js:759 `[...scopeChainOf(scope), this.unscoped].find(…)`；
+   0.2: `for (const key of scopeChainOf(scope))`）+ chainLayers 的顺序
+   「farthest ancestor first and the exact scope last」。
+   ⚠️ **每作用域只准一个 root**（0.3 :721 / 0.2 executor 同理），所以挂之前必须先看这一层有没有。
    与 §3.6 的预设重绑**互不依赖**：重绑换的是祖先层，这里写的是自己那层。
-3. **守卫：没有 ptcRuntime 就不声明**。官方在**装配期**才要它（requirePtcRuntime :2863-2865 抛
-   mode "both" requires a PTC runtime），而那句跑在 systemPrompt.assemble 里面 —— 后果是这名队员
+3. **守卫：没有 ptcRuntime 就不声明**。官方在**装配期**才要它（0.3 的 requirePtcRuntime 抛
+   'mode "ptc" requires a PTC runtime'；0.3 的 PTC registry inject 还含 systemPrompt），
+   而那句跑在 systemPrompt.assemble 里面 —— 后果是这名队员
    **每一次请求都失败**，比不开这一档糟得多。所以 applyMemberBatch 先 pick(ctx, 'ptcRuntime') 探一次，
    探不到就记一条点名原因的诊断（integration-test §7.10 有这条负对照：把守卫反过来写，测试当场崩在官方那句错上）。
 
@@ -1039,6 +1062,30 @@ B 同一份组件只差呈现档做负对照（ptc 拿到 / both 拿不到 ⇒ �
 C 真起 FastCtx 服务器验证四个 job 工具确实发布，并**真调一次** `ops_run_background`（发布 ≠ 可用），
 D shell 组件：`ops_bash` 已发布，且 ops 原文「Prefer bash…」与本包的 OVERRIDE 同时进段。
 （这条工具入库：别人装完也能跑；长期保护仍在 §7.11 与 drift-check 10f/10g。）
+### 3.9 呈现档 root registry 必须**同步**挂（2026-12-14 第四轮真机 session-d710ceb7）
+
+**症状**：队员每一轮的第一次工具调用报 `Error: unknown tool "X"`，模型原样重试就成功。
+native / ptc 两档都中（tester-p4 的 `pwsh`、verify-p4 每轮首个 `run_code`）。
+
+**根因**：`dsh-agent-loop` 的 `preStep()` 先 `ToolStep.capture(this.loopCtx.tools, this)`（`lib/index.js:713`），
+之后 `dsh-tools.execute()` 只放行「`root.get(name)` 返回的 entry **与** 该步声明的是同一个对象」
+（`lib/index.js:837` 的 `===`）。原来用 `scoped.plugin(registry)` 挂 root —— cordis fiber 是异步的，
+`setRoot` 落在这份快照之后，于是这一步每个 entry 都换了身份，整步判 `UNKNOWN_TOOL`；
+下一步重新 capture 就对了。
+
+**约定**：
+1. `declareMemberMode` 必须**先**走 `mountRootRegistryNow()`：native → `tools.setRoot(new NativeToolRegistry())`；
+   ptc → `new PtcToolRegistry(scoped, { name: 'run_code', host: 'bound' }).mountRoot()`。两者都是纯同步的
+   （`dsh-tool-registry-native/lib/index.js:13-15`、`dsh-tool-registry-ptc/lib/index.js:1423-1429`）。
+2. `ctx.plugin(executor)` **只做回落**（老宿主 / 官方改了导出形状），且回执里必须写明「回落」——
+   那一刻第一步仍可能有一次竞态，不能假装没有。
+3. turn/start 的跨轮重装：账本还在 → 只 `topUpMemberTools` 补缺的工具（`tools.register` 单个补），
+   **不许** `disposeInstalled` 再重装（拆 root = 换 entry）；账本已空 → 完整安装，但 `skipPresetRebind`，
+   因为 `recompose()` 会 emit `tools/change` 并重算 PTC binding，同样是「快照之后改工具面」。
+4. 预设重绑只在 spawn / `agent/created` 那一次做（那时没有在途快照）。
+
+闸门：selftest「呈现档 root registry 必须**同步**挂上」（含接线顺序：`mountRootRegistryNow` 在 `scoped.plugin` 之前）、
+drift-check「native 包必须 `setRoot(new NativeToolRegistry())`」。变异：把同步挂载改成直接 `return false` → 闸门红。
 ## 4. `lib/tools.js`（`builder-host` 写）—— 九个团队工具 + 两个开关工具
 
 九个工具的**蓝本是官方 0.1.7 源码**（照抄，不要自创）：
@@ -1107,6 +1154,35 @@ export function teamToolDefinitions({ runtime, agentTeams, config, include });  
 export function controlToolDefinitions({ runtime, inject });           // -> ToolDefinition[]（两个开关）
 export { TEAM_TOOL_NAMES };                                            // 名字真值在 lib/roster.js，本模块只转发（§0.1 第 14 条）
 ```
+
+### 4.1 2026-12-14 第四轮真机定的三条硬规则
+
+1. **`report_result`：`completed` 不许带 `unresolved`**。`formatReportParts` 已经把它渲染成
+   「未决项（N，每一项都阻止验收）」，所以非空的未决项 + `completed` 是**语义矛盾**，
+   校验层直接拒（错误正文要求改成 `blocked` / `needs_decision`）。
+   真机依据：builder-p4 的 completed 报告带 2 条阻止验收的未决项，第一次只被「验收没跑」的措辞拦下，
+   改措辞后就过了；tester-p4 的独立复核因此判 rejected。
+2. **`spawn_teammate` 回执必须写 `toolSurface`**：`{ tier: 'ptc'|'native'|'inherited', runCode?: boolean }`。
+   来源是 runtime 安装账本里的 `mode`（`applyMemberBatch` 实际声明成功的那一档），**不许**按预设猜。
+   同时写一条明说档位的诊断（native 注明「没有 run_code，这是配置结果」）。
+3. **任务板拒绝 owner 时的候选名单不许截断**：`formatKnownOwners()`，24 个以内完整列出，
+   更多才折叠并给总数。真机依据：名册按创建顺序排，`slice(0,8)` 把本轮在用的 p4 三名队员全吃掉，
+   「现在能用的是」反而指向已不用的旧名字。
+
+### 4.2 判定链与报告规则的第五轮真机增量（2026-12-14 session-d710ceb7 第 6 轮）
+
+1. **自证不许覆盖独立判定**（`verdictReport`）：同一目标（同 `taskId`；无 `taskId` 时同作者）上
+   已有 `independent: true` 的判定时，作者本人再提交的判定**一律拒绝落账**（`ok:false` + 可执行说明）。
+   独立判定之间仍可互相覆盖（复核者后来改判是正常行为）。
+   ⚠️ 判据必须**包含命中的那条记录本身**：选择器从最新往回找，命中的就是这条 ——
+   写成 `row !== entry` 会让守卫形同不存在（selftest 当场打红过一版）。
+2. **`completed` 的未决项判据**：`unresolved` 里 `无` / `无。…` / `none` / `N/A` / `不适用` 视为自报为空；
+   `无风险…` / `无误…` 这类不紧跟分隔符的仍按真未决项拦。
+3. **删掉未决项要留痕**：`report_result` 记住每个作者**最近一次被拒的入参**（进程内 Map，不落盘）；
+   下一次通过时若未决项从 N 降到 0、且 `evidence`/`acceptance` 里没有那条的关键片段（前 12 字符），
+   返回值 `diagnostics` 里给一条显式诊断。不抛错 —— 报告是交付本身；但沉默会让「删掉 = 通过」成捷径。
+4. **安装回执去重**（`recordMemberNoteOnce`）：同一 agent id + 同一条原文只落一次。
+   官方在 turn 边界重建作用域会让 `installMember` 反复执行，实测一轮 34 条 notes 里 20 条是重复。
 
 ## 5. `lib/preset.js`（`builder-preset` 写）
 
@@ -1512,8 +1588,8 @@ drift-check 红的时候，它会给「精确位置」；这一节给「用户�
 | `tools.restrict({ deny })` | 只过滤**继承面**，摘不掉 own 层 | 队员仍能拿到 `spawn_teammate` / `interrupt_agent`（本插件的新手最容易踩） |
 | `tools.guard`（冻结验收文件） | `scoped.tools.guard(guard)`，拒绝是**终局** | 队员改掉测试文件而验收照样通过（判据被判定对象改写） |
 | `agent/created` / `agent/disposed` | 同步回调里装覆盖与工具面 | 队员第一步用**继承来的**组合与模型（角色配置第一步不生效，2026-11-17 真机） |
-| `agent/pre-step` **select** | 新宿主主路（0.2.1-alpha.4 起） | 角色模型不生效，且报 `agent/request proposed "X" after step preparation fixed "Y"` |
-| `agent/request` waterfall | 旧宿主兼容路 | 新宿主上它**不能改模型**（会抛）；只在旧宿主生效 |
+| `agent/pre-step` **select** | 新宿主主路（0.2.1-alpha.4 起）。⚠️ preStep 在派发本事件**之前**就读走了 `model.current()`（`dsh-agent-loop:710`），所以这里 select 对**当前** step 太晚、只对下一步生效；当前步由 `turn/start` 的早钉 `repairMemberModelSelection()` 负责 | 角色模型不生效，且报 `agent/request proposed "X" after step preparation fixed "Y"` |
+| `agent/request` waterfall | **只在旧宿主注册**（`modelApi === undefined`）。新宿主禁止再注册：官方步进准备已固定 selection，再提不同路由就整轮抛错（2026-12-14 第三轮 verify-p3） | 新宿主上它**不能改模型**（会抛）；只在旧宿主生效 |
 | `subagents.rootOf / listDescendants` | rc.3 的成员枚举与树根解析 | **队员互发消息失效**：队员 `list_agents` 只看到自己（2026-12-04 修的就是这条） |
 | `subagents.sendMessage` | 只拒「发给自己」，不要求发件人是祖先 | 队员之间发不出消息（但通常不是它的错：是名字解析/名单不全） |
 | `subagents.namesOf` | 取队员的 model-facing 名字 | `report_result` 的任务坐标对不上（症状只是「task_id 不在你名下」） |
@@ -1522,7 +1598,7 @@ drift-check 红的时候，它会给「精确位置」；这一节给「用户�
 | `agentTeams.setEnabled/isEnabled` | 官方团队开关（**本插件只读**） | 若误调 setEnabled：与官方 UI 抢开关；只读失败：`/team` 报「请在插件页启用官方行」 |
 | `workspaceRegistry.archiveSession` | `{ stopActivity }` | 归档变空操作；或把还在跑的队员停掉（自动归档必须传 `false`） |
 | `webServer.register` | `kind:'exact'` + handler | **配置页整页打不开**（唯一数据通道没了），但团队能力仍可用 |
-| `connection.requestRejection` | 写路由的官方准入闸 | 配置页 403/401（准入闸判拒绝）；或降级为「只有自定义头」，日志里有一条 warn |
+| `connection.admit` / `requestRejection` | 写路由的官方准入闸。**但 0.3 上不要从插件侧调**：WebServer 已在 dispatch 前按 `route.auth` 完成准入（`dsh-host-webserver:501/656`，官方 `dsh-host-open-in-app` 的 handler 也不调）。`admit` 内部的 `this.authentication` 会被 cordis traceable 代理转成 `ctx["connection.authentication"]`（`createTraceable` :136），非 connection 自己的 fiber 调用必抛。0.2 没有 authorize 层，`requestRejection` 是唯一一道 | 配置页 **500**「官方准入校验失败: connection.requestRejection is not a function」（0.3 删了那个 API）；或 **500**「cannot get property "connection.authentication" without inject」（0.3 上调了 admit）；或降级为「只有自定义头」，日志里有一条 warn |
 | `ctx.locale` | `getSnapshot().active` 决定中英 | 页面语言与宿主设置不一致（或整页英文/中文不切换） |
 | `settings.prepareDocument` | 定位 DSH 主目录 | 配置写到错的目录；状态文件里 `configPath` 异常 |
 | `ctx.llm.resolveModelInfo` | 思考强度档位 | 选了 `reasoning_effort` 但被丢弃（宿主抛 UNSUPPORTED_REASONING_EFFORT） |

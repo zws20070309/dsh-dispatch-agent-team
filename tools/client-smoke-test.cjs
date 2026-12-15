@@ -163,6 +163,46 @@ async function main() {
     process.exit(2);
   }
 
+  // ── 会话状态服务的取值路径（2026-12-14，0.3.0-rc.1 迁移）─────────────────────
+  // 弹窗那张提问卡全靠官方会话状态快照。0.3 把状态表从 UiSession 上**搬到了独立服务**
+  // `uiSession.sessionStatus`（asar 实读 dsh-client-ui-session-status/lib/client.js:
+  // `super(ctx, 'uiSession.sessionStatus')`），而 0.2 是 `ui.sessionStatus` 字段。
+  // 这条门钉两件事，缺一都会让 0.3 上的弹窗**静默**取不到卡：
+  //   ① 取值必须走 bridgeSessionStatus()（独立服务优先、旧字段兜底）；
+  //   ② 该服务名必须写进 exports.inject（迁移指南：未注入就读取会报 without inject）。
+  // 变异实证（2026-12-14）：把独立服务那行删掉、或把 inject 退回 ['slots','locale']，
+  // 这条都会红 —— 之前没有任何闸门覆盖它们（drift 与 selftest 当时都还是绿的）。
+  {
+    const source = require('node:fs').readFileSync(CLIENT, 'utf8');
+    check('浏览器半：会话状态走 bridgeSessionStatus（0.3 独立服务 + 0.2 旧字段兜底）', () => {
+      const helperAt = source.indexOf('function bridgeSessionStatus()');
+      if (helperAt < 0) return '没有 bridgeSessionStatus()：弹窗取提问卡的入口要重新核';
+      const body = source.slice(helperAt, helperAt + 700);
+      if (!body.includes("bridgeService('uiSession.sessionStatus')")) {
+        return '0.3 的独立服务 uiSession.sessionStatus 没被尝试 —— 0.3 上弹窗会静默取不到卡';
+      }
+      if (!body.includes('ui.sessionStatus')) {
+        return '0.2 的旧字段兜底没了 —— 0.2 宿主上弹窗会退化成「没有状态表」';
+      }
+      // 四处调用点必须都走 helper，不许再直接读 ui.sessionStatus
+      const direct = source.match(/const status = ui === undefined \|\| ui === null \? undefined : ui\.sessionStatus/gu) ?? [];
+      if (direct.length !== 0) return '还有 ' + direct.length + ' 处直接读 ui.sessionStatus（0.3 上是 undefined）：应改走 bridgeSessionStatus()';
+      return true;
+    });
+    check('浏览器半：uiSession.sessionStatus 写进了 exports.inject（不注入就读取会抛）', () => {
+      const at = source.indexOf('exports.inject = [');
+      if (at < 0) return '找不到 exports.inject';
+      const end = source.indexOf(']', at);
+      const list = source.slice(at, end);
+      if (!list.includes("'uiSession.sessionStatus'")) {
+        return 'exports.inject 里没有 uiSession.sessionStatus —— 0.3 上读它会报 cannot get property without inject';
+      }
+      if (!list.includes("'slots'") || !list.includes("'locale'")) {
+        return 'exports.inject 丢了 slots / locale —— 面板与字典都装不上';
+      }
+      return true;
+    });
+  }
   // ── CSS 不许碰全局选择器（2026-12-04，从 dsh-leader 借来的「把承诺写成门」）──────────
   // 我方**事实上**已经做到了：`grep ':root'` → 0 命中，所有选择器都用 `.dat-` 前缀。
   // 但那只是「现在没写」，不是「不许写」—— 未来谁加一条 `:root{--x:…}` 或裸 `body{}`，

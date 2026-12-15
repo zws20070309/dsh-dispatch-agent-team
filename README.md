@@ -372,6 +372,11 @@ Lead 自己复核关键结论后给你最终答案
 队员看到的是另一份子集：没有 `spawn_teammate` / `interrupt_agent`（只有 Lead 能创建或打断），
 多一个 `report_result`（交付报告）与 `ask_lead`（中途向 Lead 提问），也没有目标与子代理工具。
 
+`spawn_teammate` 的回执里还有 `toolSurface: { tier, runCode }`：`tier="ptc"` 表示这名队员
+只有 `run_code`（批量调用开），`tier="native"` 表示全套原生工具、**没有** `run_code`
+（该角色的「批量调用」是关）——这是**配置结果**，不是故障。判「队员该不该有 run_code」看这个字段，
+不要按它选的 agent 预设去猜。
+
 ### `/team status`（配置页打不开时的唯一通道）
 
 `/team status` 把已有的 runtime 状态投影成可读文本，**末行是机器可读 JSON**（人读上面几行，脚本读最后一行）：
@@ -675,6 +680,25 @@ node tools/ops-mount-check.mjs                             # dsh-ops 四组件�
 它写了必须重启什么、两档工具面各是什么、一段覆盖全部关键路径的验收提示词、
 以及每条通过/失败分别意味着什么。
 
+### 2026-12-14 第四轮真机（session-d710ceb7）修复
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 队员**每一轮**的第一次工具调用报 `unknown tool "X"`，原样重试就成功 | `ctx.plugin(registry)` 走 cordis fiber，`setRoot` 落在 `ToolStep.capture()`（`dsh-agent-loop:713`）之后；`execute()` 用 `===` 比对快照里的 entry（`dsh-tools:837`），整步判 UNKNOWN_TOOL | 改成同步 `tools.setRoot()` / `PtcToolRegistry.mountRoot()`；turn 内重装只补缺的工具，不拆已有 root、不做预设重绑 |
+| `report_result` 的 `completed` 能带着「每一项都阻止验收」的未决项通过 | 校验层只拦「没跑验收」的措辞，没拦 status 与 unresolved 的语义矛盾 | `completed` + 非空 `unresolved` 直接拒，要求改成 `blocked` / `needs_decision` |
+| 任务板拒绝 owner 时，「现在能用的是」只列前 8 个，本轮在用的成员被 `…` 吃掉 | 名单截断（名册按创建顺序排，新成员在最后） | 24 个以内完整列出；更多才折叠，并给出总数与 `list_agents` |
+| spawn 回执只写模型路由，没写「这名队员到底有没有 `run_code`」 | 回执缺字段，验收探针只能按预设猜 | 新增 `toolSurface: {tier, runCode}`，native / ptc 各补一条明说档位的诊断 |
+
+### 2026-12-14 第五轮真机（session-d710ceb7 第 6 轮）修复
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 队员**每轮**的第一次工具调用报 `unknown tool "X"`（四轮一直存在） | 同步挂载已在第四轮修好；本轮真机证实**已消失**（builder-p5 首个 `pwsh`、verify-p5 每轮首个 `run_code` 全成功） | 保持 |
+| **作者自证覆盖了别人的独立否决**：`task-4` 先被 tester-p5 判 `rejected`，随后作者自己交一份带 `accepted` 的报告，状态文件最后一句话变成 `task-4 → self-claimed`，看起来像否决被推翻 | `verdictReport` 只做「自证降级」，**没有挡住「自证改写已有独立判定」**；且判定落在**同一条**记录上，`row !== entry` 的判据会整个跳过 | 同一目标（同 taskId；无 taskId 时同作者）上已有独立判定时，自证**拒绝落账**并说明「要改结论必须由别人重判」；独立判定之间仍可覆盖 |
+| **删掉未决项就能通过**：completed 报告因 `unresolved` 里有「run_code 不存在」被拒，下一次把这条删掉就过了 | 校验只能看文本，「删掉」与「解决」不可区分 | 记下「最近一次被拒的那份入参」，下一次通过时若未决项**从 N 降到 0** 且 `evidence`/`acceptance` 里**没有那条的关键片段**，返回值里给一条显式诊断 —— 不抛错（删未决项不是伪造证据），但沉默会让「删掉 = 通过」成为捷径 |
+| **自报为空的未决项被当成阻止验收**：`unresolved: ["无。备注（非阻塞）：…"]` 被拒 | 判据只看条数 | `无` / `无。…` / `none` / `N/A` / `不适用` 视为自报为空；`无风险…` / `无误…` 这类不紧跟分隔符的仍按真未决项拦 |
+| 状态文件 `notes` 被安装回执刷屏：34 条里 20 条是同一名队员的三行重复 4 次 | 官方在 turn 边界重建队员作用域 → 重新 `installMember`，回执原样重写 | 同一名队员 + 同一条原文只落一次；装档真的变了（native→ptc）原文也变，照样各记一条 |
+
 ### 改动后的生效方式
 
 | 改动 | 生效方式 |
@@ -734,10 +758,38 @@ node tools/install.cjs --uninstall          # 推荐：走官方 CLI（先退出
 
 ---
 
-## 兼容性（DSH 0.2.2-rc.3 起）
+## 兼容性（DSH 0.3.0-rc.1 起）
 
-rc.3 对官方 Agent Teams 做了一次大改：**队员就是 subagent**。本插件跟着改了一轮，
-下面是「官方改了什么 → 本插件怎么应对」，出问题时按这张表定位。
+**当前版本 1.3.0-rc.10 声明支持 0.3.0-rc.1 / 0.3.0-rc.2**（`engines.dsh = ^0.3.0-rc.1`）。
+0.2.2 时代的 `^0.2.0-rc.2 || ^0.2.2-rc.4` 已撤下：0.3 换了工具呈现档的载体，
+旧声明会让安装器把新插件判成不兼容、或更糟 —— 装上去之后静默跑在半失效状态。
+
+rc.2 是**非破坏性**更新：本插件的官方耦合面（`drift-check` 的 107 条假设）与真链路
+（`integration --host asar` 296 条）在 rc.2 的 `app.asar` 上逐条重跑通过，无需改代码。
+升级到新的 0.3.0-rc.x 之后，建议固定跑这两条确认是否仍成立：
+
+```bash
+node tools/drift-check.cjs
+node tools/integration-test.cjs --host asar
+```
+
+### 0.3.0-rc.1 改了什么（本轮适配）
+
+| 官方变化 | 影响 | 本插件的应对 |
+|---|---|---|
+| 工具呈现档载体：`presentAs` → **`tool-executor-*`** → **`tool-registry-*`** | 旧包名 `dsh-tool-executor-*` 在 0.3 的 asar 里**零命中** → 预热必然失败 → 批量调用开关「拨了没反应」 | `lib/runtime.js` 的 `REGISTRY_PACKAGES` 候选表：新名优先、旧名兜底；命中包名进诊断 |
+| 每作用域只准一个 root registry（`setRoot`） | 同一层重复挂会抛 `Only one root tool registry…` | 挂之前先判这一层有没有；撞了分开措辞 |
+| PTC registry 的 `inject` 含 `systemPrompt` | 作用域看不到它就**不激活**，挂了也是空壳 | `declareMemberMode` 加 systemPrompt 守卫 |
+| 会话状态搬到独立服务 `uiSession.sessionStatus` | 仍读 `ui.sessionStatus` 会**静默**取不到提问卡 | `bridgeSessionStatus()` 两代都试 + 写进 `exports.inject` |
+| `data-subagent-section-header` 已删 | 入口按钮定位退到面板根（不崩但位置不对） | 降级链：旧标记 → `[role=tree]` 父节点 → 面板根 |
+| 官方 `tool.title.code` = 「源代码」/`Source code` | 工具行标签差一个词 | `lib/graph.js` 两张表同步 |
+| `ToolsService.view()` / `selectExecutor` 已删 | 测试读不到工具面 | 测试改走 `getAll(scope)` + PTC `bindings(scope)` |
+| Node 最低 24.22.3 | 旧 `>=18` 掩盖真实前提 | `engines.node` 已改 |
+
+### 0.2.2-rc.3 时代的历史变更（仍适用）
+
+rc.3 还对官方 Agent Teams 做过一次大改：**队员就是 subagent**。下表留作追溯，
+其中的包名判据已由 `tools/drift-check.cjs` 的别名表统一处理（新名优先、旧名兜底）。
 
 | 官方变化（rc.3） | 影响 | 本插件的应对 |
 |---|---|---|

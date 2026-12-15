@@ -29,14 +29,20 @@ const PLUGIN = fileURLToPath(new URL('..', import.meta.url));
 const reqPlugin = createRequire(path.join(PLUGIN, 'package.json'));
 const reqProfile = createRequire(path.join(PROFILE, 'package.json'));
 const libUrl = (name) => pathToFileURL(reqPlugin.resolve(name)).href;
+// ⚠️ 2026-12-14 修 TDZ：`say` 原本定义在下面（第 53 行），而这里的 catch 在模块顶层就调它 ——
+// 未装 dsh-ops 的机器上会抛 `ReferenceError: Cannot access 'say' before initialization`。
+// 这条本该是「没装 ops 也照常退 0」的安静路径，却成了崩溃。现在先说结论，`say` 定义移到前面。
 // 没装 dsh-ops = 本插件照常工作（ops 是可选的），这里如实说明并退 0，不算失败。
 let opsRoot;
 try {
   opsRoot = path.dirname(reqProfile.resolve('dsh-ops/package.json'));
 } catch {
-  say('本机没有已安装的 dsh-ops（profile 的 node_modules 里解析不到）：');
-  say('本插件不依赖它，ops 检测会静默跳过、队员提示词一个字节都不涨 —— 这就是「没装 ops 也能用」的样子。');
-  say('想要 ops 的能力：装 dsh-ops 插件并在插件页启用它的组件，再跑 node tools/ops-enable.cjs。');
+  process.stdout.write([
+    '本机没有已安装的 dsh-ops（profile 的 node_modules 里解析不到）：',
+    '本插件不依赖它，ops 检测会静默跳过、队员提示词一个字节都不涨 —— 这就是「没装 ops 也能用」的样子。',
+    '想要 ops 的能力：装 dsh-ops 插件并在插件页启用它的组件，再跑 node tools/ops-enable.cjs。',
+    '',
+  ].join(String.fromCharCode(10)));
   process.exit(0);
 }
 const opsFile = (rel) => pathToFileURL(path.join(opsRoot, rel)).href;

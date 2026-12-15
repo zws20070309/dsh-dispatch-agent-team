@@ -92,10 +92,21 @@ const PLUGIN_DIR = path.resolve(__dirname, '..');
  * 那份检查报告把结论带偏的方式之一。所以读取一律走别名表：先试新名，再退回旧名，
  * 两边都没有才是真红。判据本身（比对什么内容）一个字不动。
  */
+//
+// ── 2026-12-14（0.3.0-rc.1 适配）追加第二组改名：工具呈现档的载体又换了一次 ──────
+//   0.2.0/0.2.1      ：tools.presentAs(mode)（写本层 layer）
+//   0.2.2-rc.1～0.2.3：按作用域挂 executor 插件
+//                      `@deepseek-ai/dsh-tool-executor-{native,ptc}`（setExecutor/selectExecutor）
+//   0.3.0-rc.1 起    ：按作用域选 root registry
+//                      `@deepseek-ai/dsh-tool-registry-{native,ptc}`（setRoot/selectRoot）
+// 同样按「新名优先、旧名兜底」处理，这样同一条闸门在 0.2 与 0.3 两份 asar 上都能读到实体；
+// 「读到的是哪一代」由各条断言自己判（读得到才算，判据不混）。
 const OFFICIAL_PKG_ALIASES = Object.freeze({
   'dsh-experimental-agent-team': ['dsh-agent-team'],
   'dsh-experimental-tool-agent-team': ['dsh-tool-agent-team'],
   'dsh-experimental-client-ui-agent-team': ['dsh-client-ui-agent-team'],
+  'dsh-tool-executor-native': ['dsh-tool-registry-native'],
+  'dsh-tool-executor-ptc': ['dsh-tool-registry-ptc'],
 });
 
 /**
@@ -528,7 +539,17 @@ check('工作区入口依赖的官方标记与 sessionId prop 仍在（改名会
   // rc.3 的替代标记（lib/client.js 的 syncSubagentEntry / resolveSubagentPanelSession 依赖）
   if (!officialSubagentUi.includes('"data-subagent-panel"')) missing.push('rc.3 弹层根 data-subagent-panel');
   if (!officialSubagentUi.includes('"data-subagent-action"')) missing.push('rc.3 触发器 data-subagent-action');
-  if (!officialSubagentUi.includes('"data-subagent-section-header"')) missing.push('rc.3 区段标题 data-subagent-section-header');
+  // ── 2026-12-14（0.3.0-rc.1）改判：区段标题标记**已被官方删除** ─────────────────
+  // asar 实读 dsh-client-ui-subagent/lib/client.js：data 属性只剩
+  // data-subagent-current / -action / -panel / -open-aside 四个，section-header 零命中；
+  // 面板结构变成 panel[dialog] > menuBody > div[role=tree]。
+  // 所以判据从「那个属性在不在」改成「入口定位的**替代锚点**在不在」：
+  // lib/client.js 的 syncSubagentEntry 现在的降级链是 旧标记 → [role=tree] 的父节点 → 面板根。
+  // 这条闸门要防的是「官方再改一层结构，按钮静默跑到面板根」，所以钉的是 role=tree。
+  const hasSectionHeader = officialSubagentUi.includes('"data-subagent-section-header"');
+  if (!hasSectionHeader && !/role:\s*`tree`|role:"tree"|role:'tree'|role:\s*"tree"/u.test(officialSubagentUi)) {
+    missing.push('rc.3 区段标题 data-subagent-section-header（0.3 已删）与其替代锚点 role=tree 都没有');
+  }
   // sessionId 是 session 作用域的标准注入 prop（BUILTIN_SOURCE.props）；锚点靠它拿权威会话 id。
   // rc.3 的产物用**反引号**写字符串字面量（`props:[`sessionId`]`），不再是双引号 ——
   // 2026-11-15 实测：只认双引号会假红（而这条一旦假红，读的人会以为入口真的坏了）。
@@ -1292,14 +1313,28 @@ check('dsh-tools 仍提供 restrict() 且仍是「只过滤继承面」的语义
   if (!/restrict\(filter\)/u.test(source)) {
     return 'tools.restrict(filter) 消失 —— 队员的工具收窄会静默失效（TEAMMATE_TOOL_DENY 变成空转）';
   }
-  if (!source.includes('restrictableNames')) {
-    return 'restrict 的 known-name 校验（restrictableNames）不见了 —— 逐个 try/catch 调用的前提变了，请重新读官方实现';
+  // ── 2026-12-14（0.3.0-rc.1）换锚点：restrictableNames → knownNames ──────────────
+  // asar 实读 dsh-tools/lib/index.js:461 `knownNames: [...new Set([...declared.map(…), ...this.names(scope).known])]`。
+  // 语义没变（仍是「这个 scope 已知的工具名」），只是名字与拼法变了 —— 旧判据在这里假红。
+  // 两代都认，避免把「官方只是改名」误报成「校验消失了」。
+  if (!source.includes('restrictableNames') && !source.includes('knownNames')) {
+    return 'restrict 的 known-name 校验（restrictableNames / knownNames）都不见了 —— 逐个 try/catch 调用的前提变了，请重新读官方实现';
   }
   // 2026-11-07 金丝雀换羽：0.2.2-rc.1 把注释改写成 "…Restrictions intersect; scoped
   // registrations remain visible."（语义未变：own 层注册仍不受 restrict 影响，restrict(filter)/
   // restrictableNames/view(chainLayers) 实测都在）。官方再改措辞时这里先红。
-  if (!/scoped registrations remain visible|A restriction filters what a scope inherits|never what its OWN layer registers/u.test(source)) {
-    return 'restrict 的语义注释变了：不再是「过滤继承面、放行本作用域自己的注册」（新原文锚点：scoped registrations remain visible）。'
+  // ⚠️ 2026-12-14（0.3.0-rc.1）：官方又把这段注释重写了（旧锚点三句全不在了）。
+  // 实读 0.3 的 restrict() 文档："Require a scoped context… a context-global restriction would mask every"
+  // 与实现里 `this.layers.effect(this.ctx, layer => layer.restrictions.append(compiled))`
+  // —— 语义没变（仍只往**本作用域的继承层**追加限制，own 层注册不受影响）。
+  // 新增两个锚点，并且**同时**要求「作用域限定」这条更本质的事实仍在：
+  // 少了它才是真的语义变化（全局 restrict 会把 Lead 自己一起摘掉）。
+  const scopedOnly = /requires a scoped context/u.test(source) || /context-global restriction would mask/u.test(source);
+  if (!scopedOnly) {
+    return 'restrict 不再是「只对作用域生效」—— 全局收窄会把 Lead 自己也摘掉，必须重读官方实现';
+  }
+  if (!/scoped registrations remain visible|A restriction filters what a scope inherits|never what its OWN layer registers|layer\.restrictions\.append/u.test(source)) {
+    return 'restrict 的语义注释变了：不再是「过滤继承面、放行本作用域自己的注册」。'
       + '这会让队员工具名单（我们注册在 own layer）+ 收窄名单（继承面）的组合产生非预期结果，必须重读官方实现';
   }
   return true;
@@ -1356,7 +1391,24 @@ function fnBodyFrom(source, needle) {
   }
   return opened && depth === 0 ? source.slice(start, i + 1) : '';
 }
-check('承重函数差分：junction 份与 asar 份归一化后逐字一致，或差异全部在已批准清单里（P1-E）', () => {
+/** 读归档内某个包目录的 package.json 版本（读不到返回空串）。 */
+function asarVersionOf(entryFile) {
+  const m = /^(.*?\/node_modules\/@deepseek-ai\/[^/]+)\//u.exec(entryFile);
+  if (m === null) return '';
+  const manifest = asar.readJson(m[1] + '/package.json');
+  return manifest !== undefined && typeof manifest.version === 'string' ? manifest.version : '';
+}
+/** 读 junction 侧同名包的版本（读不到返回空串）。 */
+function junctionVersionOf(specifier, req) {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(req.resolve(specifier + '/package.json'), 'utf8'));
+    return typeof manifest.version === 'string' ? manifest.version : '';
+  } catch {
+    return '';
+  }
+}
+
+check('承重函数差分：同代逐字一致；跨代（junction 与 asar 不同版本）只要求承重方法两份都在（P1-E）', () => {
   const { createRequire } = require('node:module');
   const req = createRequire(path.join(PLUGIN_DIR, 'lib', 'tools.js'));
   const problems = [];
@@ -1377,6 +1429,14 @@ check('承重函数差分：junction 份与 asar 份归一化后逐字一致，�
     const a = normalizeForDiff(asarBody);
     const j = normalizeForDiff(junctionBody);
     if (a === j) continue; // 归一化后逐字一致：无需豁免
+    // ── 2026-12-14（0.3.0-rc.1）：跨代差异按「导出符号集 + 承重方法」判，不逐字比 ──────────
+    // 口径来自审计稿 §7.1 的 C 组处置：junction 份是 npm 全局的 0.2.2-rc.5、asar 份是 0.3.0-rc.1，
+    // 两代实现**本来就不该逐字相同** —— 逐字比只会产生一条永远红的噪声，而它想防的是
+    // 「同一代里两份被改歪」。所以：版本不同 → 只要求两份都仍有这个承重方法（上面的
+    // fnBodyFrom 已经证明了）；版本相同 → 仍逐字比（那才是真的『同代必须一致』）。
+    const asarVersion = asarVersionOf(fn.asarFile);
+    const junctionVersion = junctionVersionOf(fn.junctionSpecifier, req);
+    if (asarVersion !== '' && junctionVersion !== '' && asarVersion !== junctionVersion) continue;
     const approved = APPROVED_DIFFS[fn.id];
     if (typeof approved === 'string' && approved.trim() !== '') continue; // 差异已被批准且写了理由
     problems.push(`${fn.id}: 归一化后两份实现不同，且没有已批准的差异说明。jaaSar 字节=${a.length}/${j.length}。`
@@ -1994,12 +2054,28 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
     check('官方 skill 目录仍按「skill 工具可见性」绑定（我们靠这条语义让队员自动拿到目录）', () => {
       const skillToolSource = asar.read('dsh/node_modules/@deepseek-ai/dsh-tool-skill/lib/index.js') || '';
       if (skillToolSource === '') return '读不到 dsh-tool-skill/lib/index.js';
-      // 判据原文：`ctx.tools.get(skillTool.name, agent) === skillTool ? … : { skills: [] }`
-      // 即「解析到的定义不是我这个注册对象 → 目录为空」。身份比较（===）是这条语义的核心：
-      // 改成「非 undefined」会让同名遮蔽出来的另一份定义也拿到目录。
-      if (!skillToolSource.includes('ctx.tools.get(skillTool.name, agent) === skillTool')) {
-        return 'skill 目录的可见性判据变了（不再是 `ctx.tools.get("skill", agent) === skillTool`）——'
-          + ' 队员能不能自动拿到技能目录这件事需要重新核对，lib/roster.js 的收窄名单要跟着复核';
+      // ── 2026-12-14（0.3.0-rc.1）：判据从「显式身份比较」改成「root 只解析到本注册」────────
+      // asar 实读 dsh-tool-skill/lib/index.js：0.3 的 apply 里**不再**写
+      // `ctx.tools.get(skillTool.name, agent) === skillTool`；文档原话是
+      //   "The catalog is emitted only when the calling agent resolves this plugin's exact
+      //    tool registration; a restriction or scoped same-name shadow therefore removes
+      //    both the schema and its call guidance."
+      // 也就是说语义**没变**（仍是「收窄/遮蔽 → 工具与目录一起消失」），只是承载方式从
+      // 「显式比较」换成了「registry 的 root 解析」。所以判据改成：
+      //   ① 这段「exact tool registration」契约仍在文档里（措辞变了会先红，提醒去重读）；
+      //   ② 注册口仍是 ctx.tools.register(skillTool)；
+      //   ③ 目录仍挂在 agent/pre-step 上、kind 仍是 skill-catalog。
+      // 旧宿主（0.2）保留原判据，两代任一成立即可。
+      const legacyGate = skillToolSource.includes('ctx.tools.get(skillTool.name, agent) === skillTool');
+      const registryGate = /resolves this plugin's exact\s*(?:\*\s*)?tool registration/u.test(skillToolSource)
+        || skillToolSource.includes("resolves this plugin's exact tool registration");
+      if (!legacyGate && !registryGate) {
+        return 'skill 目录的可见性判据变了（既不是 `ctx.tools.get("skill", agent) === skillTool`，'
+          + '也不是 0.3 的 exact-tool-registration 契约）—— 队员能不能自动拿到技能目录要重新核对，'
+          + 'lib/roster.js 的收窄名单要跟着复核';
+      }
+      if (!skillToolSource.includes('ctx.tools.register(skillTool)')) {
+        return 'skill 工具不再经 ctx.tools.register(skillTool) 注册 —— 0.3 的 root 解析前提变了，本组断言要重写';
       }
       if (!skillToolSource.includes('"agent/pre-step"')) {
         return 'skill 目录不再挂在 agent/pre-step 上 —— 注入时机变了，integration-test §2.5 的仿真要重写';
@@ -2570,9 +2646,26 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
   // 弹窗的「实时」与「等价」不是走公开 API 契约，而是**复用官方前端自己在用的对象**
   // （同一份 eventSource、同一张 PendingQuestion 卡）。官方一改形状，我们的失败方式
   // 是静默的（画不出流式内容 / 取不到卡 → 悄悄退回消息投递），所以每条都要钉住。
-  check('uiSession.sessionStatus 快照仍带 pendingInteraction（弹窗取官方提问卡的入口）', () => {
+  check('会话状态服务仍带 pendingInteraction（弹窗取官方提问卡的入口；0.3 已搬到独立服务名）', () => {
     const uiSession = asar.read('dsh/node_modules/@deepseek-ai/dsh-client-ui-session/lib/client.js') || '';
     if (uiSession === '') return '读不到 dsh-client-ui-session/lib/client.js';
+    // ── 2026-12-14（0.3.0-rc.1）：状态表**搬家了**，不在 UiSession 上了 ─────────────
+    // asar 实读：dsh-client-ui-session/lib/client.js 里 sessionStatus **零命中**；
+    // 状态表在 dsh-client-ui-session-status/lib/client.js，以独立服务注册：
+    //   `super(ctx, 'uiSession.sessionStatus')`，字段形状不变：
+    //   `next.set(id, { running, pendingInteraction: pending.get(id), completionUnread, completionFailed })`。
+    // 本插件已改走 bridgeSessionStatus()（独立服务优先、旧字段兜底）并把它写进 exports.inject。
+    // 所以这条闸门改成：**两代任一代**成立即可，但两者都没有才是真红。
+    const statusSvc = asar.read('dsh/node_modules/@deepseek-ai/dsh-client-ui-session-status/lib/client.js') || '';
+    if (statusSvc !== '') {
+      if (!statusSvc.includes('uiSession.sessionStatus')) {
+        return '独立会话状态服务的注册名变了（不再是 uiSession.sessionStatus）—— lib/client.js 的 bridgeSessionStatus 与 exports.inject 要跟着改';
+      }
+      if (!/pendingInteraction\s*:\s*pending\.get\(id\)/u.test(statusSvc) && !/pendingInteraction\s*:/u.test(statusSvc)) {
+        return '独立状态服务的快照里不再挂 pendingInteraction —— 弹窗取不到官方提问卡，回答会退回消息投递';
+      }
+      return true;
+    }
     // 弹窗靠 sessionStatus.getSnapshot().get(sessionId).pendingInteraction 拿那张卡
     // （lib/client.js 的 bridgeQuestionCard）。官方把它改名或挪出快照 ⇒ 取不到卡
     // ⇒ 弹窗回答**静默退回消息投递**，正是用户 2026-10-13 报的那个症状。
@@ -2760,8 +2853,14 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
     }
     // own 层豁免也是前提：我们注册的团队工具/队员卡必须不受重绑影响。
     // 2026-11-07 金丝雀换羽：0.2.2-rc.1 注释改为 "…scoped registrations remain visible."（语义未变）。
-    if (!/scoped registrations remain visible|and never what its OWN layer registers/.test(tools)) {
-      return 'restrict/view 的 own 层豁免注释变了（新原文锚点：scoped registrations remain visible）—— 重读「重绑不伤 own 层」这条断言的依据';
+    // ⚠️ 2026-12-14（0.3.0-rc.1）：注释又重写了（上面三句全不在）。0.3 的实现事实是
+    //   `return this.layers.effect(this.ctx, (layer) => layer.restrictions.append(compiled), …)`
+    // —— 限制只追加到**本作用域的继承层**，own 层注册照旧可见。判据改钉这个实现事实：
+    // 它比注释稳定，而且正好就是「重绑不伤 own 层」的机制本身。
+    const ownLayerExempt = /layer\.restrictions\.append\(compiled\)/u.test(tools)
+      || /scoped registrations remain visible|and never what its OWN layer registers/u.test(tools);
+    if (!ownLayerExempt) {
+      return 'restrict/view 的 own 层豁免依据变了（0.3 的 layer.restrictions.append 与旧注释锚点都不在）—— 重读「重绑不伤 own 层」这条语句的依据';
     }
     return true;
   });
@@ -2803,7 +2902,12 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
   check('官方 select() 仍用 turnBoundary 锁住已开播的会话（我们不绕这条）', () => {
     const reg = asar.read('dsh/node_modules/@deepseek-ai/dsh-agent-preset-registry/lib/index.js') || '';
     if (reg === '') return '读不到 dsh-agent-preset-registry/lib/index.js';
-    if (!reg.includes('boundary.openTurnStartSeq !== null || boundary.lastTurn > 0')) {
+    // 0.2：`boundary.openTurnStartSeq !== null || boundary.lastTurn > 0`（turnBoundary 两段）。
+    // 0.3：`turnBoundaryOf(session).openTurnStartSeq !== null || selectableProjectionHandle.stateOf(session) === "started"`
+    // （asar 实读，:33226 附近）。语义没变（已开播就 locked），第二个信号从 lastTurn 换成投影 state。
+    const lockedGate = reg.includes('boundary.openTurnStartSeq !== null || boundary.lastTurn > 0')
+      || /openTurnStartSeq !== null \|\| this\.selectableProjectionHandle\.stateOf\(agent\.session\) === "started"/u.test(reg);
+    if (!lockedGate) {
       return 'select() 的锁定判据变了 —— 插件里「已开播就记下次派活生效」那条分支要按新判据重写';
     }
     if (!reg.includes('"agent-preset/locked"')) return '锁定错误码改名：lib/runtime.js 的 /locked|already started/ 匹配要更新';
@@ -2843,58 +2947,95 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
     const batchLoader = asar.read('dsh/node_modules/@deepseek-ai/cordis-plugin-loader/lib/index.js') || '';
     const batchBoot = asar.read('dsh/node_modules/@deepseek-ai/dsh-app-boot/lib/index.js') || '';
 
-    check('官方呈现档已改为按作用域挂 executor（Config.mode 已删；both 无承载物，官方回摆这条先红）', () => {
+    // ── 2026-12-14（0.3.0-rc.1）：三代载体都认，只判「两件事是否同时成立」──────────────
+    //   ① 旧 mode 字段确实没了（presentAs / Config.mode 都没回来）；
+    //   ② 有一个可挂的呈现档载体：executor（0.2.2～0.2.3）或 registry（0.3 起）。
+    // 为什么不再逐字钉 "Removed. Mount …"：0.3 的 dsh-tools 里这句已经不在了（Config 整段重写），
+    // 而**语义**（不许回到 mode 字段）仍然成立。钉字符串会让每次机制换代都假红一次，
+    // 而真正要防的是「官方又把 mode 加回来」—— 那件事 presentAs/Config.mode 两条就够判。
+    check('官方呈现档仍不是 mode 字段（presentAs 不许回摆），且有可挂载的 registry/executor 载体', () => {
       if (batchTools === '') return '读不到 dsh-tools';
       // ⚠️ 2026-11-07 判据翻转（原判据是「联合类型是 native|ptc」）。
       //
-      // 0.2.2-rc.1 把呈现档机制整个换了：ToolsService.Config.mode 是 z.never()，官方原话
-      // "Removed. Mount a native or PTC tool executor instead."；官方 ptc.patch.yml 直接挂
-      // tool-executor-ptc 行。本插件 applyMemberBatch 已改走 executor 挂载（warmExecutorModules
-      // + scoped.plugin）。官方若把 mode 字段加回来，这条必须先红：那时 both 语义要人工重评。
-      if (!batchTools.includes('Removed. Mount a native or PTC tool executor instead.')) {
-        return 'ToolsService.Config.mode 的 "Removed. Mount …" 说明不见了 —— 官方可能恢复了 mode 字段，'
-          + 'applyMemberBatch 的 executor 挂载与 both 语义需要人工重评';
-      }
-      if (!/mode:\s*z\.never\(\)/u.test(batchTools)) {
-        return 'Config.mode 不再是 z.never() —— 官方呈现档判据又变了，重读 dsh-tools 的 Config';
-      }
+      // ① 旧 mode 字段两条腿都不许回来（任一回来 = 官方回摆，both 语义要人工重评）。
       if (/presentAs\(mode\) \{/.test(batchTools)) {
         return 'dsh-tools 又出现了 presentAs —— 官方回摆了旧机制，declareMemberMode 需要人工重评';
+      }
+      if (/mode:\s*z\.union\(/u.test(batchTools) || /mode:\s*z\.enum\(/u.test(batchTools)) {
+        return 'Config.mode 又变成可选枚举了 —— 官方恢复了 mode 字段，applyMemberBatch 与 both 语义要人工重评';
+      }
+      // ② 载体必须存在其一：0.3 的 root registry（setRoot）或 0.2.2～0.2.3 的 executor（setExecutor）。
+      if (!batchTools.includes('setRoot(registry) {') && !batchTools.includes('setExecutor(')) {
+        return 'dsh-tools 里既没有 setRoot（0.3 registry）也没有 setExecutor（0.2 executor）—— 呈现档没有任何可挂载的载体，'
+          + 'warmExecutorModules + declareMemberMode 整条链要重写';
       }
       return true;
     });
 
-    check('executor 选择=最近作用域赢（setExecutor 每作用域一个；本插件同步挂载依赖这个语义）', () => {
+    check('呈现档选择=最近作用域赢（registry 的 setRoot 或 executor 的 setExecutor 每个作用域一个）', () => {
       if (batchTools === '') return '读不到 dsh-tools';
-      if (!batchTools.includes('selectExecutor(scope) {')) return 'selectExecutor 不见了 —— 呈现档选择语义变了，declareMemberMode 的「最近一层赢」前提没了';
-      if (!/for \(const key of scopeChainOf\(scope\)\)/u.test(batchTools)) return 'selectExecutor 不再沿 scopeChainOf 走 —— 最近作用域赢的语义变了';
-      if (!batchTools.includes('Only one tool executor may be registered in each scope')) return '「每作用域一个 executor」的限制没了 —— both 语义要人工重评';
+      // ── 2026-12-14（0.3.0-rc.1）换锚点：selectExecutor → selectBaseRoot ──────────────
+      // asar 实读：0.3 用 `setRoot(registry)` 选 root、`selectBaseRoot(scope)` 沿
+      // `[...scopeChainOf(scope), this.unscoped].find(found => found !== void 0)` 找最近一层，
+      // 撞车文案是 "Only one root tool registry may be installed in each scope"。
+      // 语义与 0.2 的 selectExecutor 完全一致（最近作用域赢、每作用域一个），只是名字变了。
+      const isRegistry = batchTools.includes('setRoot(registry) {');
+      const isExecutor = batchTools.includes('selectExecutor(scope) {');
+      if (!isRegistry && !isExecutor) return 'setRoot / selectExecutor 都不见了 —— 呈现档选择语义变了，declareMemberMode 的「最近一层赢」前提没了';
+      if (isRegistry) {
+        if (!/selectBaseRoot\(scope\) \{/u.test(batchTools)) return '0.3 的 selectBaseRoot(scope) 不见了 —— registry 最近作用域赢的入口变了';
+        if (!/for \(const key of scopeChainOf\(scope\)\)/u.test(batchTools) && !batchTools.includes('...scopeChainOf(scope)')) {
+          return 'selectBaseRoot 不再沿 scopeChainOf 走 —— 最近作用域赢的语义变了';
+        }
+        if (!batchTools.includes('Only one root tool registry may be installed in each scope')) {
+          return '「每作用域一个 root registry」的限制没了 —— 本插件要同步挂载的前提不成立，both 语义要人工重评';
+        }
+      } else {
+        if (!/for \(const key of scopeChainOf\(scope\)\)/u.test(batchTools)) return 'selectExecutor 不再沿 scopeChainOf 走 —— 最近作用域赢的语义变了';
+        if (!batchTools.includes('Only one tool executor may be registered in each scope')) return '「每作用域一个 executor」的限制没了 —— both 语义要人工重评';
+      }
       if (!batchScope.includes('farthest ancestor first and the exact scope last')) {
         return 'dsh-scope 的 chainLayers 顺序注释变了（顺序一旦翻转，最近作用域赢的判据就是假的，功能会反过来被预设压住）';
       }
       return true;
     });
 
-    check('PTC executor 执行期仍要求 ptcRuntime（本插件那条守卫的理由还成立）', () => {
-      if (batchExecPtc === '') return '读不到 dsh-tool-executor-ptc';
-      if (!batchExecPtc.includes('requirePtcRuntime')) return 'ptc executor 的 requirePtcRuntime 不见了 —— runtime.js 的 ptcRuntime 守卫要重评';
-      if (!batchExecPtc.includes('requires a PTC runtime')) return 'PTC executor 不再因缺运行时报错 —— 守卫语义变了，重读官方实现';
-      if (!batchExecPtc.includes('ctx.get("ptcRuntime")')) return 'ptc executor 取运行时的口子变了（不再是 ctx.get("ptcRuntime")）';
-      if (!batchExecPtc.includes('is the only tool you can call directly')) {
+    check('PTC 呈现档执行期仍要求 ptcRuntime（本插件那条守卫的理由在两个载体上都成立）', () => {
+      // 候选由别名表展开：0.3 读 tool-registry-ptc，0.2 读 tool-executor-ptc（同一份判据）。
+      if (batchExecPtc === '') return '读不到 PTC 呈现档包（tool-registry-ptc / tool-executor-ptc）';
+      // ① 运行时守卫：两代同一句话（0.3 的 requirePtcRuntime 原样保留）。
+      if (!batchExecPtc.includes('requirePtcRuntime')) return 'PTC 包的 requirePtcRuntime 不见了 —— runtime.js 的 ptcRuntime 守卫要重评';
+      if (!batchExecPtc.includes('requires a PTC runtime')) return 'PTC 包不再因缺运行时报错 —— 守卫语义变了，重读官方实现';
+      if (!batchExecPtc.includes('ctx.get("ptcRuntime")')) return 'PTC 包取运行时的口子变了（不再是 ctx.get("ptcRuntime")）';
+      // ② PTC_ONLY 段文案（§7.10 拿它当钥匙）。两代措辞不同，两条都认。
+      const hasPtcOnly = batchExecPtc.includes('is the only tool you can call directly')
+        || batchExecPtc.includes('a tool call naming any other tool fails');
+      if (!hasPtcOnly) {
         return '官方 PTC_ONLY 文案变了：§7.10 拿它当钥匙，ptc 两条断言会假绿或假红，按新文案改判据';
       }
-      if (batchExecNative === '') return '读不到 dsh-tool-executor-native';
-      if (!batchExecNative.includes('setExecutor')) return 'native executor 不再调 setExecutor —— 挂载机制变了';
+      // ③ 挂载口：0.3 走 mountRoot()（→ ctx.tools.setRoot），0.2 走 setExecutor。
+      if (batchExecNative === '') return '读不到 native 呈现档包（tool-registry-native / tool-executor-native）';
+      const patchable = batchExecNative.includes('setRoot(new NativeToolRegistry())')
+        || batchExecNative.includes('setExecutor');
+      if (!patchable) return 'native 包既不调 setRoot（0.3）也不调 setExecutor（0.2）—— 挂载机制变了';
       return true;
     });
 
-    check('deprecated 声明包仍在且按档挂 executor（本插件已改走 Loader 直挂；预热路径钉在这里）', () => {
+    check('deprecated 声明包仍在且按档挂载体（本插件已改走 Loader 直挂；预热路径钉在这里）', () => {
       if (batchPres === '') return '读不到 dsh-agent-tool-presentation';
-      // 声明包仍只认 native|ptc 两档（.required()）；both 在 executor 架构下没有承载物。
+      // 声明包仍只认 native|ptc 两档（.required()）；both 在两个架构下都没有承载物。
       for (const value of ['"native"', '"ptc"']) {
         if (!batchPres.includes(value)) return '声明包的 Config 联合类型里少了 ' + value;
       }
-      if (!batchPres.includes('NativeToolExecutor : PtcToolExecutor')) return '声明包不再按档挂 executor —— 官方换档机制又变了，重读';
+      // ── 2026-12-14（0.3.0-rc.1）：声明包自己就是**新老包名的桥** ─────────────────────
+      // asar 实读 dsh-agent-tool-presentation/lib/index.js：
+      //   import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+      //   function apply(ctx, config) { ctx.plugin(config.mode === 'native' ? NativeToolRegistry : PtcToolRegistry) }
+      // 0.2 那版是 NativeToolExecutor : PtcToolExecutor。两代都认 —— 这条要防的是
+      // 「官方连这个桥都删了」，那才是真的没路可走。
+      const bridge = batchPres.includes('NativeToolRegistry : PtcToolRegistry')
+        || batchPres.includes('NativeToolExecutor : PtcToolExecutor');
+      if (!bridge) return '声明包不再按档挂载体（registry/executor 都不认）—— 官方换档机制又变了，重读';
       // 本插件预热路径的依据：宿主挂了 Loader 服务（app-boot 挂载、ctx.get("loader") 可取），
       // loader.import(name) 走内部模块解析（asar 闭包）。这两行变了，warmExecutorModules 要换路子。
       if (batchBoot === '' || !batchBoot.includes('ctx.get("loader")')) return 'app-boot 不再暴露 loader 服务（ctx.get("loader")）—— warmExecutorModules 的模块来源断了，要换路子';
@@ -2926,14 +3067,24 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
     if (!sub.includes('if (composition.persona !== void 0) childCtx.systemPrompt.section({')) {
       return 'dsh-subagent 不再用 childCtx.systemPrompt.section 覆盖 per-child persona：本包 pinMemberPersona 的手法失去官方先例，要重读';
     }
-    if (!sub.includes('name: "deployment:persona-prefix",')) return '它覆盖的段名变了（与我们钉的不再是同一个槽位）';
+    // 0.3 改用常量：`name: PERSONA_PREFIX_SECTION`（from @deepseek-ai/dsh-system-prompt）。
+    // 段名真值不变（deployment:persona-prefix），只是不再内联字面量。两种写法都认。
+    if (!sub.includes('name: "deployment:persona-prefix",') && !sub.includes('name: PERSONA_PREFIX_SECTION')) {
+      return '它覆盖的段名变了（与我们钉的不再是同一个槽位）';
+    }
     return true;
   });
 
   check('dsh-persona 仍是 scope-only：挂在全局会撞（本包 try/catch 的语义依据）', () => {
     const pe = asar.read('dsh/node_modules/@deepseek-ai/dsh-persona/lib/index.js') || '';
     if (pe === '') return '读不到 dsh-persona/lib/index.js';
-    if (!pe.includes('collides with the registry')) return 'dsh-persona 不再声明「与注册表同名会撞」：撞车时的降级形状要重读';
+    // 0.3 的注释改成 "Registers prefix and suffix as ordinary scoped system sections. Disposing
+    //  the plugin reveals any inherited or earlier same-scope persona definitions." —— 语义更明确了
+    // （同层同名就是「后注册压前注册」）。判据钉这条新原文，另加 inject 必须仍含 systemPrompt。
+    const collideNote = pe.includes('collides with the registry')
+      || pe.includes('earlier same-scope persona definitions');
+    if (!collideNote) return 'dsh-persona 不再声明「同层同名 persona 的降级形状」：撞车时的行为要重读';
+    if (!pe.includes('inject = ["systemPrompt"]')) return 'dsh-persona 不再只注入 systemPrompt：本包 try/catch 的前提变了';
     if (!pe.includes('name: PERSONA_PREFIX_SECTION')) return 'dsh-persona 注册段名的方式变了';
     return true;
   });

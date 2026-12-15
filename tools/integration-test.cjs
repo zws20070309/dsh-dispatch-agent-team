@@ -44,12 +44,27 @@
  * 退出码：0 = 全通过；1 = 有断言失败；2 = 环境不满足（缺依赖接线 / 官方 API 形状变了）。
  */
 
+//
+// ── 宿主选择（2026-12-14，结束假绿）───────────────────────────────────────────
+// 本脚本默认对**桌面端真身**（app.asar 里 0.3.0-rc.1）跑；`--host junction` 才对
+// npm 全局 CLI 的依赖闭包跑（0.2 兼容验证）。没带参数时：有 $DSH_INSTALL_DIR 就 asar。
+// 为什么必须显式：junction 份实测是 0.2.2-rc.5，桌面端跑的是 0.3.0-rc.1 ——
+// 对前者报 282/282 全绿、对后者零覆盖，那就是「假绿」。
+
 'use strict';
 
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const hostLib = require('./lib-host.cjs');
+
+// 目标宿主是 asar 而当前进程不是 Electron 时，**重跑自己**（绝不静默退回 junction 份）。
+{
+  const host = hostLib.resolveHost(process.argv.slice(2));
+  const status = hostLib.ensureRuntime(host, process.argv.slice(2));
+  if (status !== undefined) process.exit(status);
+}
 
 const PLUGIN_DIR = path.resolve(__dirname, '..');
 const libUrl = (file) => pathToFileURL(path.join(PLUGIN_DIR, 'lib', file)).href;
@@ -102,23 +117,17 @@ function check(name, fn) {
 /** 让 cordis 的 plugin fiber 进入 active（服务才可被取到）。 */
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-/** 读一个已解析模块的版本，供「我到底测的是哪一份」透明化。 */
+/**
+ * 本次测试的宿主访问器：所有 @deepseek-ai/* 的解析 / 读取 / 版本都只经它。
+ * 由 main() 初始化一次，见 tools/lib-host.cjs（asar 与 junction 两个真身都可指）。
+ */
+let hostAccess;
+
+/** 读一个宿主模块的版本，供「我到底测的是哪一份」透明化。 */
 function versionOf(specifier) {
-  try {
-    const entry = require.resolve(specifier);
-    let dir = path.dirname(entry);
-    for (let depth = 0; depth < 6; depth += 1) {
-      const manifest = path.join(dir, 'package.json');
-      if (fs.existsSync(manifest)) {
-        const parsed = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-        if (typeof parsed.version === 'string') return `${parsed.name}@${parsed.version}`;
-      }
-      dir = path.dirname(dir);
-    }
-  } catch {
-    return `${specifier}@?`;
-  }
-  return `${specifier}@?`;
+  const manifest = hostAccess === undefined ? undefined : hostAccess.manifestOf(specifier);
+  if (manifest !== undefined) return manifest.name + '@' + manifest.version;
+  return specifier + '@?';
 }
 
 async function main() {
@@ -138,14 +147,17 @@ async function main() {
   // （`dsh-base/cordis.patch.yml:166-170`），所以这里照同一形状挂上。
   let workingDirectorySvc;
   let toolWorkingDirectory;
+  // 宿主访问器必须先于任何 @deepseek-ai 解析建立：它决定「测的是 asar 那份还是 junction 那份」。
+  hostAccess = hostLib.openHost(process.argv.slice(2));
+  console.log(`宿主：${hostAccess.describe()}`);
   try {
-    cordis = await import('@deepseek-ai/cordis');
-    scopePkg = await import('@deepseek-ai/dsh-scope');
-    dshTools = await import('@deepseek-ai/dsh-tools');
-    dshSystemPrompt = await import('@deepseek-ai/dsh-system-prompt');
-    dshSkill = await import('@deepseek-ai/dsh-skill');
-    skillFs = await import('@deepseek-ai/dsh-skill-filesystem');
-    toolSkill = await import('@deepseek-ai/dsh-tool-skill');
+    cordis = await hostAccess.load('@deepseek-ai/cordis');
+    scopePkg = await hostAccess.load('@deepseek-ai/dsh-scope');
+    dshTools = await hostAccess.load('@deepseek-ai/dsh-tools');
+    dshSystemPrompt = await hostAccess.load('@deepseek-ai/dsh-system-prompt');
+    dshSkill = await hostAccess.load('@deepseek-ai/dsh-skill');
+    skillFs = await hostAccess.load('@deepseek-ai/dsh-skill-filesystem');
+    toolSkill = await hostAccess.load('@deepseek-ai/dsh-tool-skill');
   } catch (error) {
     console.error('[integration-test] 解析不到官方运行时模块，先修依赖接线：');
     console.error(`  ${error && error.message ? error.message : String(error)}`);
@@ -252,34 +264,53 @@ async function main() {
   } catch {
     executorPlan = 'separate-executor';
   }
-  // 解析口必须与 dsh-tools 同源：executor 是它的**同级依赖**，只存在于 dsh 的依赖闭包里，
-  // 插件目录的 junction 上没有它（实测 require.resolve 直接 MODULE_NOT_FOUND）。
-  const { createRequire } = require('node:module');
-  const fromTools = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
-  let NativeExecutor;
-  let PtcExecutorModule;
-  try {
-    NativeExecutor = fromTools('@deepseek-ai/dsh-tool-executor-native');
-    PtcExecutorModule = fromTools('@deepseek-ai/dsh-tool-executor-ptc');
-  } catch {
-    NativeExecutor = undefined;
-    PtcExecutorModule = undefined;
-  }
-  if (executorPlan === 'separate-executor' && NativeExecutor === undefined) {
-    console.error('[integration-test] 官方已移除 tools 的 mode 配置，但 dsh-tool-executor-native 解析不到：');
-    console.error('  这条闸门需要一个能执行工具的 executor 才能跑（官方口径：挂 native 或 PTC executor）。');
-    console.error('  修法：确认全局 dsh 的依赖闭包完整（node tools/repair.cjs 会报依赖接线）。');
+  // 呈现档模块：一律经 hostAccess 按「新名优先」去找（0.3 tool-registry-* / 0.2 tool-executor-*）。
+  // 以前这里写死旧包名，于是在 0.3 上「解析不到 → 直接 exit 2」；候选表由 lib-host.cjs 持有，
+  // 顺序与 lib/runtime.js 的 REGISTRY_PACKAGES 一致。
+  const NativeRegistry = await hostAccess.registryOf('native');
+  const PtcRegistry = await hostAccess.registryOf('ptc');
+  const presentationKind = NativeRegistry === undefined
+    ? 'none'
+    : (NativeRegistry.pkg.includes('tool-registry') ? 'registry' : 'executor');
+  if (executorPlan === 'separate-executor' && NativeRegistry === undefined) {
+    console.error('[integration-test] 官方已移除 tools 的 mode 配置，但 native registry/executor 两份候选都解析不到：');
+    console.error('  这条闸门需要一个能承载工具执行的东西才能跑（官方口径：挂 native 或 PTC registry/executor）。');
+    console.error(`  本次宿主：${hostAccess.describe()}`);
     process.exit(2);
   }
 
   const root = new Context();
+  // ── 0.3.0-rc.1 的前置服务（缺了 systemPrompt / tools 永远 pending）──────────────────
+  // asar 实读：SystemPrompt.inject = ["sessionProjections"]；sessionProjections 由
+  // dsh-session-projection 提供（它自己 inject = ["sessionData"] → dsh-session-data-persisted
+  // → dsh-session-persistence-jsonl 提供落盘根）。0.2.x 的 SystemPrompt 不吃这条依赖，
+  // 所以这一段按**能力**决定挂不挂，不写版本号。
+  if (hostAccess.has('@deepseek-ai/dsh-session-data-persisted')) {
+    const tempSessions = path.join(tempHome, 'sessions');
+    fs.mkdirSync(tempSessions, { recursive: true });
+    const serviceChain = [
+      ['@deepseek-ai/dsh-session-persistence-jsonl', { root: tempSessions }],
+      ['@deepseek-ai/dsh-session-data-persisted', {}],
+      ['@deepseek-ai/dsh-session-projection', {}],
+    ];
+    for (const [name, config] of serviceChain) {
+      const mod = await hostAccess.load(name);
+      root.plugin(mod.default ?? mod, config);
+      await tick();
+      await tick();
+    }
+    if (root.get('sessionProjections') === undefined) {
+      console.error('[integration-test] sessionProjections 没起来：0.3 的 systemPrompt 会因此永远 pending。');
+      process.exit(2);
+    }
+  }
   root.plugin(SystemPrompt, { includeHarnessIdentity: true, personaPrefix: '', includeRuntimeContext: true });
   await tick();
   if (executorPlan === 'separate-executor') {
     // 新路：tools 服务先起，executor 随后在**同一 scope** 里选中自己。
     root.plugin(ToolRuntime, {});
     await tick();
-    root.plugin(NativeExecutor);
+    root.plugin(NativeRegistry.module);
     await tick();
   } else {
     // 旧路（rc.4 及以前）：mode 直接写在 tools 的配置里。
@@ -317,16 +348,17 @@ async function main() {
       }
       // 新宿主：both 档已随 presentAs 一起删除（native / ptc 二选一）。
       if (mode === 'both') return 'unavailable';
-      const mod = mode === 'native' ? NativeExecutor : PtcExecutorModule;
-      if (mod === undefined) return 'unavailable';
-      scopeCtx.plugin(mod);
-      return 'executor';
+      // 0.3：按作用域选 root registry；0.2.2：按作用域挂 executor。候选由 hostAccess 给。
+      const picked = mode === 'native' ? NativeRegistry : PtcRegistry;
+      if (picked === undefined) return 'unavailable';
+      scopeCtx.plugin(picked.module);
+      return picked.pkg.includes('tool-registry') ? 'registry' : 'executor';
     },
   };
   presentation.mode = typeof toolsApi().presentAs === 'function' ? 'presentAs' : 'executor';
   console.log(`呈现档声明口：${presentation.mode === 'presentAs'
     ? '旧宿主 tools.presentAs（native / ptc / both 三档）'
-    : '新宿主按作用域挂 executor（native / ptc 两档；both 已被官方删除）'}`);
+    : `按作用域挂 ${presentationKind}（native / ptc 两档；both 已被官方删除）`}`);
 
   // ── wireOf：两代宿主同一判据（放在 main 顶层，两个测试块都要用） ─────────────────
   //
@@ -340,11 +372,27 @@ async function main() {
   const wireOf = (scopeKey) => {
     const tools = root.get('tools');
     if (typeof tools.wireSchemas === 'function') return tools.wireSchemas(scopeKey);
-    const description = tools.selectExecutor(scopeKey).describe(tools.definitions(scopeKey));
-    return {
-      schemas: description.schemas ?? [],
-      knownNames: description.knownNames ?? [...tools.view(scopeKey).knownNames],
-    };
+    // 0.2.2-rc.1～0.2.3：selectExecutor(scope).describe(definitions(scope))。
+    // 0.3.0-rc.1：这两个方法都没了；「送给模型的工具」仍由 scope 的 entry 名单决定，
+    // 而 toolView(scope).knownNames 由 getAll 派生 —— 同一组名字，只是没有 schema 细节。
+    // 取不到 describe 时如实退回这一条，不假装拿到了 schema。
+    // 0.3：`selectExecutor` / `definitions` 都没了。官方等价物是
+    //   `selectRoot(scope).getAll(scope)` —— 那就是**这个 step 会 declare 的 entry 名单**
+    //   （dsh-tools/lib/index.js:673 `getAll(scope) { return this.callRoot(() => resolveToolList(this.selectRoot(scope).getAll(scope))) }`）。
+    // 所以 wire 的 knownNames 直接用 root 的 getAll(scope)，与 toolView 区分开：
+    // toolView 是「能碰到的一切」（含 PTC 程序内绑定），wire 是「模型能直呼的」。
+    if (typeof tools.selectExecutor === 'function' && typeof tools.definitions === 'function') {
+      const description = tools.selectExecutor(scopeKey).describe(tools.definitions(scopeKey));
+      return {
+        schemas: description.schemas ?? [],
+        knownNames: description.knownNames ?? [...toolView(scopeKey).knownNames],
+      };
+    }
+    if (typeof tools.getAll === 'function') {
+      const direct = tools.getAll(scopeKey) ?? [];
+      return { schemas: [], knownNames: direct.map((definition) => definition.name) };
+    }
+    return { schemas: [], knownNames: [...toolView(scopeKey).knownNames] };
   };
 
   // 「这一代宿主还有没有 both 档」是**整份台架共用**的事实（两个测试块都要判），
@@ -454,10 +502,14 @@ async function main() {
   // `ctx.tools.get(skillTool.name, agent) === skillTool` 决定（`dsh-tool-skill/lib/index.js:936`），
   // workingDirectory 只提供 cwd 参数，不参与可见性。所以替身不会让那几条断言变成假绿灯 ——
   // 它们仍然由真实的 tools 收窄语义驱动。
+  // 0.3.0-rc.1 的 tool-skill 多调一个 `host(session)`（asar 实读
+  // dsh-tool-skill/lib/index.js:701 `const host = ctx.workingDirectory.host(agent.session)`），
+  // 0.2 没有这一步。替身两支都给，且都不参与可见性判据（见上）。
   const fakeWorkingDirectory = {
     ensure: () => PLUGIN_DIR,
     get: () => PLUGIN_DIR,
     change: async () => PLUGIN_DIR,
+    host: () => PLUGIN_DIR,
   };
   preset.ctx.provide('workingDirectory', fakeWorkingDirectory);
   await tick();
@@ -511,7 +563,41 @@ async function main() {
   }
   await tick();
 
-  const visibleNames = (scopeKey) => [...root.get('tools').view(scopeKey).visible.keys()].sort();
+  // ── 工具视图：两代宿主同一个读法（2026-12-14）──────────────────────────────
+  // 旧宿主（≤0.2.3）：`tools.view(scope)` 返回 `{visible: Map, knownNames: [...]}`。
+  // 0.3.0-rc.1：`view()` 已删除（ToolRuntime.prototype 上没有它），等价物是
+  // `tools.getAll(scope)`（= `resolveToolList(selectRoot(scope).getAll(scope))`，
+  // dsh-tools/lib/index.js:673-675），返回工具**定义数组**。
+  // 本台架只消费 `visible.has/get/keys/size` 这一小组语义，所以用一张 Map 对标旧形状 ——
+  // 断言一个字不改，换的只是取值路径。
+  const toolView = (scopeKey) => {
+    const tools = root.get('tools');
+    if (tools === undefined) throw new Error('tools 服务不存在（组合没起来）');
+    if (typeof tools.view === 'function') return tools.view(scopeKey);
+    // 0.3 的 root 分两类返回：
+    //   * native root：getAll(scope) 就是全套工具定义；
+    //   * PTC root：getAll() **只返回 run_code 这一个 entry**（asar 实读
+    //     dsh-tool-registry-ptc/lib/index.js:1313 `getAll() { return [this.entry] }`），
+    //     程序里可调的那批在 `bindings(scope)`（:1324）。
+    // 旧宿主 tools.view() 的语义是「这个 agent 能碰到的一切」，所以这里把两者并起来，
+    // 断言才不需要为「直呼」与「程序内」分别写一遍 —— 换的是取值路径，不是判据。
+    const list = tools.getAll(scopeKey) ?? [];
+    let bindings = [];
+    try {
+      const base = typeof tools.selectBaseRoot === 'function' ? tools.selectBaseRoot(scopeKey) : undefined;
+      if (base !== undefined && base !== null && typeof base.bindings === 'function') {
+        bindings = base.bindings(scopeKey) ?? [];
+      }
+    } catch { bindings = []; }
+    const visible = new Map();
+    for (const definition of [...list, ...bindings]) {
+      if (definition === undefined || definition === null) continue;
+      if (typeof definition.name !== 'string') continue;
+      if (!visible.has(definition.name)) visible.set(definition.name, definition);
+    }
+    return { visible, knownNames: [...visible.keys()] };
+  };
+  const visibleNames = (scopeKey) => [...toolView(scopeKey).visible.keys()].sort();
   const leadTools = visibleNames(KEY.lead);
   const scoutTools = visibleNames(KEY.scout);
   const builderTools = visibleNames(KEY.builder);
@@ -523,7 +609,7 @@ async function main() {
   // 为什么要单独钉（2026-12-04）：上面那条「名字表覆盖」门只证明 teamToolDefinitions
   // **能产出**定义；但工具要真的装上，还得走 installTeamTools → scoped.tools.register。
   // 中间任何一步（include 传错、作用域不对、registry 过滤）都会让它在模型侧**不存在**，
-  // 而不报任何错。这里读的是真实 cordis 视图（root.get('tools').view(scope).visible），
+  // 而不报任何错。这里读的是真实 cordis 视图（toolView(scope).visible），
   // 就是模型实际看得见的那个集合。
   check('handoff_evidence：真实安装路径装进了队员与 Lead 的工具面（读的是 cordis 视图）', () => {
     if (!scoutTools.includes(roster.HANDOFF_TOOL_NAME)) {
@@ -567,7 +653,7 @@ async function main() {
   check('收窄只影响该队员：另一个队员同样收窄，preset 平面本身不受影响', () => {
     const builderLeak = roster.TEAMMATE_TOOL_DENY.filter((name) => builderTools.includes(name));
     if (builderLeak.length > 0) return `builder 队员漏了：${builderLeak.join(', ')}`;
-    const presetStillHas = roster.TEAMMATE_TOOL_DENY.filter((name) => !root.get('tools').view(KEY.preset).visible.has(name));
+    const presetStillHas = roster.TEAMMATE_TOOL_DENY.filter((name) => !toolView(KEY.preset).visible.has(name));
     if (presetStillHas.length > 0) return `preset 平面的工具被误删：${presetStillHas.join(', ')}`;
     return true;
   });
@@ -584,7 +670,7 @@ async function main() {
     if (!scoutTools.includes(roster.REPORT_TOOL_NAME)) return `队员没有 ${roster.REPORT_TOOL_NAME}`;
     if (leadTools.includes(roster.REPORT_TOOL_NAME)) return `Lead 也拿到了 ${roster.REPORT_TOOL_NAME}（应当只给队员）`;
     // own 层注册的 send_message 压过 preset 平面同名的那份；restrict 也摘不掉 own 层。
-    const own = root.get('tools').view(KEY.scout).visible.get('send_message');
+    const own = toolView(KEY.scout).visible.get('send_message');
     if (own === undefined) return 'own 层的 send_message 不见了（作用域分层语义变了）';
     if (own.description.includes('synthetic')) return 'preset 层的 send_message 压过了 own 层注册（分层方向反了）';
     return true;
@@ -610,7 +696,7 @@ async function main() {
       // 前提（夹具自检）：这个工具在**继承面（preset 平面）**上真的存在，
       // 否则下面的「队员没有」是空断言。直接读 preset 平面，不靠 Lead 的工具面
       // （Lead 自己也注册了一份同名团队工具，会掩盖继承面缺失）。
-      if (!root.get('tools').view(KEY.preset).visible.has(name)) {
+      if (!toolView(KEY.preset).visible.has(name)) {
         return `前提不成立：继承面（preset 平面）上没有 ${name}，下面的断言会变成空断言`;
       }
       if (scoutTools.includes(name)) {
@@ -631,7 +717,7 @@ async function main() {
     // 直接对 own 层名字再下一次 deny：restrict 接受（它在继承面里也有同名），但 own 层那份必须还在。
     const scopedTools = scoutScope.ctx.get('tools');
     scopedTools.restrict({ deny: ['send_message'] });
-    const after = root.get('tools').view(KEY.scout).visible.get('send_message');
+    const after = toolView(KEY.scout).visible.get('send_message');
     if (after === undefined) return 'own 层的 send_message 被 restrict 摘掉了 —— 官方语义不是这样，设计前提不成立';
     if (after.description.includes('synthetic')) return 'restrict 把继承面的同名工具放行回来了（应当是 own 层赢）';
     return true;
@@ -671,7 +757,7 @@ async function main() {
   skillKeyOf(KEY.scout, 'scout-agent');
   skillKeyOf(KEY.builder, 'builder-agent');
 
-  const skillTool = root.get('tools').view(KEY.preset).visible.get('skill');
+  const skillTool = toolView(KEY.preset).visible.get('skill');
   check('skill 三件套真的装上了（夹具自检：否则下面几条会变成空断言）', () => {
     if (skillTool === undefined) return 'preset 平面上没有 skill 工具 —— 夹具没装成，本组断言无意义';
     if (root.get('skills') === undefined) return 'skills 服务没起来（SkillRegistry 没装上）';
@@ -716,7 +802,7 @@ async function main() {
       let restrictDisposer;
       try { restrictDisposer = own.restrict({ deny: ['subagent'] }); } catch { restrictThrew = true; }
       try { if (typeof restrictDisposer === 'function') restrictDisposer(); } catch { /* 回卷失败不影响判定 */ }
-      const stillVisible = root.get('tools').view(KEY.scout).visible.has('subagent');
+      const stillVisible = toolView(KEY.scout).visible.has('subagent');
       if (restrictThrew && !stillVisible) return '夹具自检不成立：restrict 这次真的摘掉了 own 层工具，说明官方语义变了，本用例要重写';
       if (!stillVisible) return 'own 层的 subagent 没进 visible —— 夹具没生效，断言无意义';
       // 真正的断言：这一版的队员身上必须有拦截守卫，且它认得出 subagent。
@@ -784,18 +870,61 @@ async function main() {
   await tick();
   skillKeyOf(KEY_SKILL_DENIED, 'skill-denied-agent');
   const deniedCatalog = catalogTextOf(await runPreStep(KEY_SKILL_DENIED));
-  check('负对照：摘掉 skill 后工具与技能目录**同时**消失（这就是上面几条要拦的静默失效）', () => {
-    if (root.get('tools').get('skill', KEY_SKILL_DENIED) !== undefined) {
+  // ⚠️ 2026-12-14（0.3.0-rc.1）：这条负对照在 0.3 上**行为变了**，必须分开判两件事。
+  //   0.2：tool-skill 的目录门是 `ctx.tools.get('skill', agent) === skillTool`（身份比较），
+  //        摘掉工具 ⇒ 目录一起消失。
+  //   0.3：asar 实读 dsh-tool-skill/lib/index.js —— 目录 emission 的 pre-step 回调
+  //        **完全不读工具可见性**（只读 ctx.skills.snapshot + usable()）；
+  //        绑定改由「插件挂载在哪个 scope」承担。于是 restrict 摘掉 skill 后，
+  //        插件仍在那个 scope 活着 → **目录照发**。
+  // 这条对产品是真实风险（若有人把 skill 加进 TEAMMATE_TOOL_DENY，0.3 上队员会
+  // 「看得到技能说明、却调不了 skill 工具」），所以断言不能删、也不能改成恒真：
+  // 工具那半条两代都必须成立；目录那半条按宿主代别记录事实。
+  const skillToolStillGone = root.get('tools').get('skill', KEY_SKILL_DENIED) === undefined;
+  const skillGateIsIdentity = (() => {
+    const src = hostAccess.fileOf === undefined ? '' : '';
+    try {
+      const text = hostAccess.readFile('@deepseek-ai/dsh-tool-skill', 'lib', 'index.js');
+      return text.includes('ctx.tools.get(skillTool.name, agent) === skillTool');
+    } catch { return false; }
+  })();
+  check('负对照：摘掉 skill 后工具一定消失；目录是否跟着消失按宿主代别如实记录', () => {
+    if (!skillToolStillGone) {
       return 'deny skill 没生效 —— 负对照不成立，上面两条断言可能是假绿灯';
     }
-    if (deniedCatalog !== undefined) {
-      return '工具摘了但目录还在 —— 「可见性绑定」不成立，本组断言的前提要重写（dsh-tool-skill:207）';
+    if (skillGateIsIdentity && deniedCatalog !== undefined) {
+      return '这一代宿主是身份门（2.x），但工具摘了目录还在 —— 「可见性绑定」不成立，本组断言的前提要重写';
+    }
+    if (!skillGateIsIdentity && deniedCatalog === undefined) {
+      // 也允许：0.3 若哪天把目录也绑回可见性，这条会走这里。那时应把上面的 identity 判据同步改掉。
+      return '目录跟着消失了，但这一代的门不是身份比较 —— 官方又改了绑定方式，请重读并更新本组断言';
     }
     return true;
   });
 
   // ── 3) 段遮蔽 ──────────────────────────────────────────────────────────────
-  const promptOf = async (scopeKey) => renderPrompt(await root.get('systemPrompt').assemble({ scope: scopeKey }));
+  // ── 装配：两代同一个读法（2026-12-14）────────────────────────────────────────
+  // 0.3 的 PTC_ONLY / SDK 段是**按 toolStep 条件渲染**的：
+  //   `text: ({toolStep}) => registry.declaredBy(toolStep) ? PTC_ONLY_INSTRUCTION : ''`
+  //   （dsh-tool-registry-ptc/lib/index.js 的 mountRoot）
+  // 0.2 的 executor 则是无条件写 `text: PTC_ONLY_INSTRUCTION`。
+  // 所以：这个 scope 有 PTC root 就必须按真实形状传 toolStep（模真的会看到那段），
+  // 没有就照旧只传 scope。判据一个字不改，换的只是「装配时给不给 step」。
+  const ptcEntryFor = (scopeKey) => {
+    const tools = root.get('tools');
+    if (tools === undefined || typeof tools.selectBaseRoot !== 'function') return undefined;
+    try {
+      const base = tools.selectBaseRoot(scopeKey);
+      return base !== undefined && typeof base.get === 'function' ? base.get('run_code') : undefined;
+    } catch { return undefined; }
+  };
+  const assembleScope = (scopeKey) => {
+    const entry = ptcEntryFor(scopeKey);
+    return entry === undefined
+      ? root.get('systemPrompt').assemble({ scope: scopeKey })
+      : root.get('systemPrompt').assemble({ scope: scopeKey, toolStep: { agent: scopeKey, declarations: [entry] } });
+  };
+  const promptOf = async (scopeKey) => renderPrompt(await assembleScope(scopeKey));
 
   const leadPrompt = await promptOf(KEY.lead);
   const scoutPrompt = await promptOf(KEY.scout);
@@ -950,8 +1079,8 @@ async function main() {
   // 复现 2026-09-28 用户截到的「宿主诊断（配置文件可能有问题）」假警报：
   //   ① 信息性记录（DSH 主目录 / 配置文件）与真故障共用一条通道，页面在**一切正常**时
   //      也渲染成红色告警；
-  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:745）与
-  //      `writeStatusFile()`（同文件 :749 调用 → :796 定义，内部 :816 `getConfigPath`）都是 fire-and-forget，
+  //   ② 同一句被记了两遍 —— apply() 里 `loadConfig()` 预热（lib/index.js:830）与
+  //      `writeStatusFile()`（同文件 :930 调用 → :985 定义，内部 :1011 `getConfigPath`）都是 fire-and-forget，
   //      而旧实现把「已算过」的检查放在 `await settings.prepareDocument()` **之前**、
   //      赋值放在 await **之后**，于是第二个调用者从同一个窗口挤进来又算了一遍。
   // 这里用**全新的模块实例**（带 query 的 URL = 新的 ESM 记录），否则会被上面 §7 已缓存的 state 影响。
@@ -975,6 +1104,47 @@ async function main() {
   check('诊断通道：一切正常时故障通道为空（截图里的红色假警报）', () => (
     raceProblems.length === 0 ? true : `故障通道里有 ${raceProblems.length} 条：${raceProblems.join(' | ')}`
   ));
+  // ── 诊断通道只放降级/失败：预热**命中**属于正常信息 ─────────────────────────────
+  // 2026-12-14 真机第三次：配置页顶端弹出橙色「宿主诊断（配置文件可能有问题）」框，
+  // 里面两条却是「native 预热命中 / ptc 预热命中」—— 全绿的事实被渲染成两个警告。
+  // 根因：warmExecutorModules 用 recordDiagnostic 记了**成功**。
+  // 用行为判据（跑两次真预热），不用源码正则：
+  //   ① 全部命中 → diagnostics 必须空，两条命中必须在 notes 里；
+  //   ② 全部失败 → 两条失败必须在 diagnostics 里（降级要看得见，不能一刀切搬去 notes）。
+  {
+    const okRuntime = await import(`${libUrl('runtime.js')}?warm-reclass-ok=${Date.now()}`);
+    const okCtx = {
+      get: (name) => (name === 'loader'
+        ? { import: async (pkg) => ({ name: 'patch-' + pkg, apply() {} }) }
+        : undefined),
+    };
+    await okRuntime.warmExecutorModules(okCtx);
+    const badRuntime = await import(`${libUrl('runtime.js')}?warm-reclass-bad=${Date.now()}`);
+    const badCtx = {
+      get: (name) => (name === 'loader'
+        ? { import: async () => { throw new Error('nope'); } }
+        : undefined),
+    };
+    await badRuntime.warmExecutorModules(badCtx);
+
+    check('诊断通道：预热**命中**是正常信息（进 notes），只有降级/失败才进 diagnostics', () => {
+      const okDiagnostics = okRuntime.diagnostics();
+      if (okDiagnostics.length !== 0) {
+        return '预热全部命中时故障通道非空（' + okDiagnostics.join(' | ') + '）—— 配置页会弹橙色「配置文件可能有问题」框，而里面写的是成功信息';
+      }
+      const okNotes = okRuntime.notes();
+      const hitLines = okNotes.filter((line) => line.includes('预热命中'));
+      if (hitLines.length !== 2) {
+        return '两个档的命中都必须进 notes（供排查），实际 ' + hitLines.length + ' 条：' + okNotes.join(' | ');
+      }
+      const badDiagnostics = badRuntime.diagnostics().filter((line) => line.includes('预热失败'));
+      if (badDiagnostics.length !== 2) {
+        return '预热失败必须进诊断通道（降级要看得见），实际 ' + badDiagnostics.length + ' 条：' + badRuntime.diagnostics().join(' | ');
+      }
+      return true;
+    });
+  }
+
   check('诊断通道：并发定位 DSH 主目录/配置文件各只记一条（不是两条）', () => {
     const home = raceNotes.filter((line) => line.startsWith('DSH 主目录'));
     const file = raceNotes.filter((line) => line.startsWith('配置文件'));
@@ -1001,7 +1171,8 @@ async function main() {
 
   // 用**真的** dsh-commands 服务（不是替身）：只有真注册表才有作用域分层，
   // 「/team 只属于调度模式」这条边界必须靠真分层来验证。
-  const CommandRuntime = (await import('@deepseek-ai/dsh-commands')).default;
+  // 也经 hostAccess：否则 --host asar 时期这里会解析到 junction 的 0.2 份，服务形状与 asar 不一致。
+  const CommandRuntime = (await hostAccess.load('@deepseek-ai/dsh-commands')).default;
   const fakeWebServer = { routes: [], register(route) { this.routes.push(route); return () => {}; } };
   /** 每个 preset 作用域 → preset id（模拟官方 `agentPresets.composedPreset(ctx)` 的返回：**字符串**）。 */
   const presetIdByScope = new Map();
@@ -1029,7 +1200,7 @@ async function main() {
 
   const indexModule = await import(libUrl('index.js'));
   const presetModule = await import(libUrl('preset.js'));
-  const appliedBefore = root.get('tools').view(KEY.lead).visible.size;
+  const appliedBefore = toolView(KEY.lead).visible.size;
 
   /**
    * 复刻**官方 loader 下的 ctx 语义**：属性访问一个不在本 fiber inject 列表里的服务会抛
@@ -1071,14 +1242,16 @@ async function main() {
   //
   // 这里补的就是官方那条解析路径：用 dsh-tools 的解析口（与宿主同源）把两个包 import 出来。
   // 只实现 `import`（预热只用这一个方法），其余方法不造 —— 造了就等于自造接口。
+  // ⚠️ 2026-12-14：这里**必须**与测试目标宿主同源。以前用 createRequire(require.resolve(
+  // '@deepseek-ai/dsh-tools')) 指 junction 份，于是 --host asar 时插件预热会拿到 0.2 的
+  // executor 而不是 0.3 的 registry —— 那正是「假绿」的第二种形态（测的是别处）。
+  // hostAccess.load 在 asar 模式返回 0.3 那份，在 junction 模式返回 0.2 那份，与真机一致。
   if (root.get('loader') === undefined) {
-    const { createRequire } = require('node:module');
-    const fromToolsForLoader = createRequire(require.resolve('@deepseek-ai/dsh-tools'));
     root.plugin({
       name: 'fake-host-loader',
       apply(ctx) {
         ctx.provide('loader', {
-          import: async (name) => fromToolsForLoader(name),
+          import: async (name) => hostAccess.load(name),
         });
       },
     });
@@ -1161,7 +1334,7 @@ async function main() {
   check('host apply()：注册了配置页路由，且没打挂已有的工具注册面', () => {
     if (route === undefined) return `没有注册 /zws-dispatch-agent-team/api，已注册：${JSON.stringify(fakeWebServer.routes)}`;
     if (typeof route.handler !== 'function') return 'route.handler 不是函数';
-    if (root.get('tools').view(KEY.lead).visible.size < appliedBefore) return 'apply() 反而弄丢了工具';
+    if (toolView(KEY.lead).visible.size < appliedBefore) return 'apply() 反而弄丢了工具';
     return true;
   });
 
@@ -1205,6 +1378,304 @@ async function main() {
         return `可选服务缺席时没有注册配置页路由，已注册：${JSON.stringify(bareRoutes.map((r) => r.path))}`;
       }
       if (typeof bareRoute.handler !== 'function') return 'bare 路由的 handler 不是函数';
+      return true;
+    });
+  })();
+
+  // ── 0.3 形态的准入闸：connection 只剩 admit（requestRejection 在 0.3.0-rc.1 被删除）──
+  //
+  // 真机 P0（2026-12-14）：桌面端配置页整页 500，文案「官方准入校验失败：
+  // connection.requestRejection is not a function」。根因很具体：handleApi 裸调了一个
+  // 0.3 已删除的 API —— 0.2.2-rc.5 的 requestRejection 只是 admit() 的糖
+  // （dsh-client-connection/lib/index.js:737-740），0.3 把这层糖删了只剩 admit（同文件 :419）。
+  // 判据此前是源码正则「必须出现 requestRejection(req)」，等于把糖固化成了唯一正确答案，
+  // 于是 240 条断言全绿、真机整页 500。
+  //
+  // 这条门用**真宿主加载的 HostConnectionService.prototype.admit** 跑，不是替身：
+  // 证明 admit 存在、返回值形状确实是 {rejection}/{peer}，我们的 admissionRejection 能翻译；
+  // 再用真 http server 打真 handler，证明线上是 200/403 而不是 500。
+  await (async () => {
+    const connPkg = await hostAccess.load('@deepseek-ai/dsh-client-connection');
+    const Proto = connPkg !== undefined && connPkg.HostConnectionService !== undefined
+      ? connPkg.HostConnectionService.prototype
+      : undefined;
+    const hostAdmit = Proto !== undefined && typeof Proto.admit === 'function' ? Proto.admit : undefined;
+    /**
+     * 只满足 admit 依赖的 this：Host/Origin 判定用宿主**真实现**（isTrusted / isTrustedRequest），
+     * 认证结果由本用例注入 —— 认证 provider 不是被测对象。
+     * 两代 admit 的依赖不同：0.3 用 authentication.authenticate，0.2 用 browserAuth。
+     * @param verdict - 认证结论（{peer} 或 {rejection}）。
+     */
+    const hostWith = (verdict) => {
+      const svc = {
+        disposed: false,
+        trustedHosts: [],
+        owner: { get: () => ({ host: '127.0.0.1', protocol: 'http:' }) },
+        authentication: { authenticate: () => verdict },
+        browserPeer: verdict !== null && typeof verdict === 'object' ? verdict.peer : undefined,
+        peers: new Map(),
+        browserAuth: {
+          isAuthenticated: () => verdict !== null && typeof verdict === 'object' && verdict.peer !== undefined,
+          authenticateApi: () => undefined,
+        },
+      };
+      if (Proto !== undefined && typeof Proto.isTrusted === 'function') svc.isTrusted = Proto.isTrusted;
+      if (Proto !== undefined && typeof Proto.isTrustedRequest === 'function') svc.isTrustedRequest = Proto.isTrustedRequest;
+      return svc;
+    };
+    const ADMIT_REQ = { headers: { host: '127.0.0.1:51661' } };
+    const PEER = { id: 'peer-1', signal: { aborted: false } };
+
+    check('准入闸：真宿主的 connection 必须有 admit（0.3 删了 requestRejection 后它是唯一稳定面）', () => {
+      if (Proto === undefined) return '宿主没有导出 HostConnectionService —— 判据前提变了，先查包名/导出是否换了';
+      if (hostAdmit === undefined) return 'connection 服务没有 admit() —— 0.2 与 0.3 都该有它';
+      return true;
+    });
+    check('准入闸：admit 返回 {peer} 时必须放行（admissionRejection → undefined）', () => {
+      if (hostAdmit === undefined) return '没有 admit，上一条已报';
+      const admission = hostAdmit.call(hostWith({ peer: PEER }), ADMIT_REQ);
+      if (admission === null || typeof admission !== 'object' || admission.peer === undefined) {
+        return '真 admit 放行时的返回形状变了：' + JSON.stringify(admission);
+      }
+      const rejection = indexModule.admissionRejection(
+        { admit: (req) => hostAdmit.call(hostWith({ peer: PEER }), req) }, ADMIT_REQ);
+      return rejection === undefined ? true : '放行被翻成拒绝（' + String(rejection) + '）—— 配置页会 403';
+    });
+    check('准入闸：admit 返回 {rejection} 时必须翻成该状态码（0.3 的唯一拒绝路径）', () => {
+      if (hostAdmit === undefined) return '没有 admit，上一条已报';
+      const admission = hostAdmit.call(hostWith({ rejection: 401 }), ADMIT_REQ);
+      if (admission === null || typeof admission !== 'object' || admission.rejection !== 401) {
+        return '真 admit 拒绝时的返回形状变了：' + JSON.stringify(admission);
+      }
+      const rejection = indexModule.admissionRejection(
+        { admit: (req) => hostAdmit.call(hostWith({ rejection: 401 }), req) }, ADMIT_REQ);
+      return rejection === 401 ? true : '拒绝码没透出（实得 ' + String(rejection) + '）';
+    });
+
+    // 端到端：0.3 形状的 connection（**只有** admit）装进一个新 root，打真 handler。
+    const { Context: C } = cordis;
+    const e2e = new C();
+    const e2eRoutes = [];
+    e2e.provide('webServer', { register(r) { e2eRoutes.push(r); return () => {}; } });
+    e2e.provide('logger', { warn() {}, info() {}, error() {} });
+    /** 当前这条 e2e 请求的认证结论，按用例切换。 */
+    let e2eVerdict = { peer: PEER };
+    /** 0.3 形状：**没有** requestRejection 字段 —— 与真机 0.3.0-rc.1 一致。 */
+    const e2eConnection = { admit: (req) => hostAdmit.call(hostWith(e2eVerdict), req) };
+    if (e2eConnection.requestRejection !== undefined) throw new Error('用例自造错误：0.3 形状不该有 requestRejection');
+    e2e.provide('connection', e2eConnection);
+    let e2eApplyError;
+    try { await indexModule.apply(e2e, {}); } catch (error) { e2eApplyError = error; }
+    const e2eRoute = e2eRoutes.find((candidate) => candidate.kind === 'exact' && candidate.path === '/zws-dispatch-agent-team/api');
+
+    let e2eNormal = { error: '未执行' };
+    let e2eRejected = { error: '未执行' };
+    if (e2eApplyError === undefined && e2eRoute !== undefined) {
+      const server = http.createServer((req, res) => e2eRoute.handler(req, res));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = server.address().port;
+      const post = (body) => new Promise((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1', port, method: 'POST', path: '/zws-dispatch-agent-team/api',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(body),
+            'x-dsh-plugin': 'zws-dispatch-agent-team',
+          },
+        }, (res) => {
+          let out = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { out += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, out }));
+          res.on('error', (error) => resolve({ error: String(error.message) }));
+        });
+        req.on('error', (error) => resolve({ error: String(error.message) }));
+        req.end(body);
+      });
+      e2eNormal = await post(JSON.stringify({ op: 'get' }));
+      e2eVerdict = { rejection: 403 };
+      e2eRejected = await post(JSON.stringify({ op: 'get' }));
+      e2eVerdict = { peer: PEER };
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    check('准入闸端到端：0.3 形状（只有 admit）下配置页请求必须是 200，不许 500', () => {
+      if (e2eApplyError !== undefined) return '新 root 的 apply 抛了：' + (e2eApplyError && e2eApplyError.message ? e2eApplyError.message : String(e2eApplyError));
+      if (e2eRoute === undefined) return '新 root 没有注册配置页路由';
+      if (e2eNormal.error !== undefined) return '请求在客户端就失败了：' + e2eNormal.error;
+      if (e2eNormal.status === 500) return '仍然 500：' + String(e2eNormal.out).slice(0, 200);
+      if (e2eNormal.status !== 200) return '状态码 ' + e2eNormal.status + '，期望 200：' + String(e2eNormal.out).slice(0, 200);
+      const parsed = JSON.parse(e2eNormal.out || '{}');
+      if (parsed.ok !== true) return '200 但 ok 不是 true：' + String(e2eNormal.out).slice(0, 200);
+      return true;
+    });
+    check('准入闸端到端：admit 判拒绝时配置页必须按宿主给定的拒绝码拒绝（不是 200 放行、也不是 500）', () => {
+      if (e2eRejected.error !== undefined) return '请求在客户端就失败了：' + e2eRejected.error;
+      // ⚠️ 期望值不能写死 403：两代的拒绝码语义不同 ——
+      //   0.2.2-rc.5 的 admit 自己决定（Host 不信任=403、无凭证=401，见其 :742-750）；
+      //   0.3.0-rc.1 直接透传 authentication provider 的 rejection（:419-423，可 401/503）。
+      // 写死 403 会让 junction 那一轮假红（实测就是这么红的）。所以期望值从**真 admit** 推出。
+      const probe = hostAdmit === undefined ? undefined : hostAdmit.call(hostWith({ rejection: 403 }), ADMIT_REQ);
+      const expected = probe !== null && typeof probe === 'object' && typeof probe.rejection === 'number' ? probe.rejection : undefined;
+      if (expected === undefined) return '推不出宿主自己的拒绝码（真 admit 没有返回 {rejection}）—— 判据前提变了';
+      if (!(expected >= 400 && expected < 500)) return '宿主给出的拒绝码不是 4xx（' + String(expected) + '）—— 前提变了';
+      if (e2eRejected.status !== expected) {
+        return '状态码 ' + e2eRejected.status + '，期望 ' + expected + '（宿主自己的拒绝码）：' + String(e2eRejected.out).slice(0, 200);
+      }
+      return true;
+    });
+
+    check('准入闸：真 isTrustedRequest 认 node IncomingMessage 的形状（同源放行、跨站 403）', () => {
+      // 我们传给 admit 的是 **node IncomingMessage**，不是官方内部那个
+      // { headers, method, url: URL, transport, signal, socket } 快照。
+      // 这两者差一个 `url`（node 是字符串）——官方 isTrustedApiRequest 只读 headers，
+      // 所以形状兼容；但这是**推论**，得用真实现验一次，否则「传错了对象却碰巧能跑」这种
+      // 只在某个分支上才炸的坑会留到真机。
+      const sameOrigin = hostAdmit.call(hostWith({ peer: PEER }), { headers: { host: '127.0.0.1:51661' } });
+      if (sameOrigin === null || typeof sameOrigin !== 'object' || sameOrigin.peer === undefined) {
+        return '同源的 node req 被拒了：' + JSON.stringify(sameOrigin) + ' —— 那配置页在真机上必 403';
+      }
+      const crossSite = hostAdmit.call(hostWith({ peer: PEER }), {
+        headers: { host: '127.0.0.1:51661', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      });
+      if (crossSite === null || typeof crossSite !== 'object' || crossSite.rejection !== 403) {
+        return '跨站请求没被 403 拒掉（实得 ' + JSON.stringify(crossSite) + '）—— Host/Origin 栅栏在这条路径上没生效';
+      }
+      return true;
+    });
+
+    // ── 场景 C：0.3 的**真形状** —— webServer 有 authorize（dispatch 前已准入）─────────
+    // 这条钉的是 2026-12-14 真机第二次 P0：connection.admit 在 0.3 上一调就抛
+    // （`cannot get property "connection.authentication" without inject`，机制见
+    //  lib/index.js 的 webServerAdmitsBeforeDispatch 注释）。
+    // 所以这里把 connection.admit 换成一抛就炸的桩：只要 handler 还敢调它，就必然 500。
+    const c3 = new C();
+    const c3Routes = [];
+    c3.provide('webServer', {
+      register(r) { c3Routes.push(r); return () => {}; },
+      // 0.3 的 WebServerService 有这个方法（dsh-host-webserver:656），0.2 没有。
+      authorize() { return { kind: 'allow', peer: PEER }; },
+    });
+    c3.provide('logger', { warn() {}, info() {}, error() {} });
+    c3.provide('connection', {
+      admit() { throw new Error('cannot get property "connection.authentication" without inject'); },
+    });
+    let c3ApplyError;
+    try { await indexModule.apply(c3, {}); } catch (error) { c3ApplyError = error; }
+    const c3Route = c3Routes.find((candidate) => candidate.kind === 'exact' && candidate.path === '/zws-dispatch-agent-team/api');
+    let c3Reply = { error: '未执行' };
+    if (c3ApplyError === undefined && c3Route !== undefined) {
+      const server = http.createServer((req, res) => c3Route.handler(req, res));
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = server.address().port;
+      c3Reply = await new Promise((resolve) => {
+        const req = http.request({
+          host: '127.0.0.1', port, method: 'POST', path: '/zws-dispatch-agent-team/api',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength('{"op":"get"}'),
+            'x-dsh-plugin': 'zws-dispatch-agent-team',
+          },
+        }, (res) => {
+          let out = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => { out += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, out }));
+          res.on('error', (error) => resolve({ error: String(error.message) }));
+        });
+        req.on('error', (error) => resolve({ error: String(error.message) }));
+        req.end('{"op":"get"}');
+      });
+      await new Promise((resolve) => server.close(resolve));
+    }
+    check('准入闸端到端：webServer 有 authorize（dispatch 前已准入）时，handler 绝不许再调 connection.admit', () => {
+      if (c3ApplyError !== undefined) return '新 root 的 apply 抛了：' + (c3ApplyError.message || String(c3ApplyError));
+      if (c3Route === undefined) return '0.3 形状的 root 没有注册配置页路由';
+      if (c3Reply.error !== undefined) return '请求在客户端就失败了：' + c3Reply.error;
+      if (c3Reply.status === 500) {
+        return '又 500 了（handler 调了 connection.admit）：' + String(c3Reply.out).slice(0, 200);
+      }
+      if (c3Reply.status !== 200) return '状态码 ' + c3Reply.status + '，期望 200：' + String(c3Reply.out).slice(0, 200);
+      const parsed = JSON.parse(c3Reply.out || '{}');
+      if (parsed.ok !== true) return '200 但 ok 不是 true：' + String(c3Reply.out).slice(0, 200);
+      return true;
+    });
+
+    // ── 团队开启：真 cordis 的子 ctx 上必须取得到顶层（0.3 删了 ctx.root）─────────
+    // integration 原来只拿**根 ctx** 跑 runtime.enable(root, ...)，而根 ctx 上
+    // `ctx.root` 返回 undefined **不抛** —— 于是同一个 bug 在台架上永远绿。
+    // 真机走的是 agent / preset 作用域 ctx，那里访问 .root 必抛（下面这条当场验它）。
+    {
+      const probeRoot = new C();
+      let probeChild;
+      probeRoot.plugin({ name: 'probe-child', apply(c) { probeChild = c; } });
+      await tick(); await tick();
+      let rootAccessThrew = false;
+      try { void probeChild.root; } catch { rootAccessThrew = true; }
+      const runtimeSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'lib', 'runtime.js'), 'utf8');
+      const wStart = runtimeSrc.indexOf('function globalContextOf(');
+      const wEnd = wStart < 0 ? -1 : runtimeSrc.indexOf(String.fromCharCode(10) + '}' + String.fromCharCode(10), wStart) + 3;
+      let walker;
+      let walkerError;
+      try {
+        walker = new Function(runtimeSrc.slice(wStart, wEnd) + '; return globalContextOf;')();
+      } catch (error) { walkerError = error; }
+      check('团队开启：0.3 的节点 ctx 上访问 .root 会抛，globalContextOf 必须取到顶层且不抛', () => {
+        if (wStart < 0) return '找不到 globalContextOf';
+        if (walkerError !== undefined) return 'globalContextOf 抽不出来：' + walkerError.message;
+        // 两代在这里**本来就不一样**：0.2 有 ctx.root 访问器（子 ctx 读得到），0.3 删了（读即抛）。
+        // 判据必须按宿主分，否则 junction 那轮会假红（实测就是这么红的）。
+        if (hostAccess.host.mode === 'asar' && !rootAccessThrew) {
+          return '0.3 的子 ctx 上 .root 居然不抛 —— 判据前提变了（cordis 又把 root 加回来了？那得重新核 walker 是否还必要）';
+        }
+        if (hostAccess.host.mode === 'junction' && rootAccessThrew) {
+          return '0.2 的子 ctx 上 .root 应该读得到 —— 判据前提变了（这次改动会变成多余；确认后再动）';
+        }
+        const got = walker(probeChild);
+        if (got !== probeRoot) return 'globalContextOf(子 ctx) 没取到顶层 ctx —— 会退回在 agent 作用域上订阅，队员事件一个都收不到';
+        if (walker(probeRoot) !== probeRoot) return 'globalContextOf(顶层) 必须幂等返回自己';
+        if (walker(undefined) !== undefined) return 'globalContextOf(undefined) 必须原样返回';
+        return true;
+      });
+    }
+
+    // ── 准入判据本身：WebServer 的 authorize 只有 0.3 有 ──────────────────────────
+    // webServerAdmitsBeforeDispatch 靠 typeof webServer.authorize 区分两代。
+    // 这条用**真宿主类**验这个判据成立，否则判据恒 false → 0.3 上又去调 admit → 又 500。
+    const wsPkg = await hostAccess.load('@deepseek-ai/dsh-host-webserver');
+    const wsProto = wsPkg?.WebServer?.prototype ?? wsPkg?.default?.prototype;
+    check('准入判据：WebServer 的 authorize 只有 0.3 有（webServerAdmitsBeforeDispatch 靠它区分两代）', () => {
+      if (wsProto === undefined) return '找不到 WebServer.prototype —— 判据前提变了';
+      const has = typeof wsProto.authorize === 'function';
+      if (hostAccess.host.mode === 'asar' && !has) {
+        return '0.3 的 WebServer 没有 authorize —— 判据恒 false，我们会在 0.3 上去调 admit 然后整页 500';
+      }
+      if (hostAccess.host.mode === 'junction' && has) {
+        return '0.2 的 WebServer 居然有 authorize —— 判据前提变了（老宿主也会跳过自查 = 裸奔）';
+      }
+      return true;
+    });
+
+    // ── 成员面：把「0.3 的 agentTeams 没有 listMembers」从注释变成可执行判据 ──────
+    // 修配置页 P0 时顺手扫出来的第二个同类缺陷（见 lib/tools.js 的 readMemberRows 注释）。
+    // 这条用**真宿主类**判，不是替身：0.2 的 agentTeams 有 listMembers（readMemberRows 走它），
+    // 0.3 没有（必须走 subagents.listDescendants）。任何一边变了，这条就红。
+    const teamPkg = await hostAccess.load('@deepseek-ai/dsh-agent-team');
+    const subPkg = await hostAccess.load('@deepseek-ai/dsh-subagent');
+    const teamProto = teamPkg?.TeamService?.prototype ?? teamPkg?.default?.prototype;
+    const subProto = subPkg?.SubagentRuntime?.prototype ?? subPkg?.default?.prototype;
+    check('成员面：agentTeams 两代都没有 listMembers，成员枚举只在 subagents 上（真宿主类实读）', () => {
+      // 我一开始写的是「0.2 有、0.3 没有」，junction 那一轮当场判红 —— 实测两边都没有：
+      //   0.2.2-rc.5 dsh-agent-team/lib/index.js:752 只 super 了 "agentTeams"，无 listMembers；
+      //   0.3.0-rc.1 的 TeamService 同样只有 isEnabled/setEnabled/createTask/getTask/listTasks/updateTask。
+      // 所以 team-api.listMembers 里「有 listMembers 就用它」那条分支**两代都不走**，
+      // 真正干活的永远是 subagents.listDescendants —— 这条断言就是钉住这个事实。
+      if (teamProto !== undefined && typeof teamProto.listMembers === 'function') {
+        return hostAccess.host.mode + ' 的 agentTeams.listMembers 居然存在了 —— readMemberRows 的首选分支要重新验';
+      }
+      if (subProto === undefined || typeof subProto.listDescendants !== 'function') {
+        return hostAccess.host.mode + ' 宿主的 subagents 没有 listDescendants —— readMemberRows 在这里拿不到名册';
+      }
       return true;
     });
   })();
@@ -1288,7 +1759,7 @@ async function main() {
   // 传 KEY.lead 会连测试自己铺的 preset 夹具一起看到（夹具里正好有同名的 deny-target）。
   const GLOBAL_ONLY = { name: 'no-scope-layer' };
   check('边界：宿主半**不再**注册控制面（全局层里不该有 /team 或开关工具）', () => {
-    const globalTools = [...root.get('tools').view(GLOBAL_ONLY).visible.keys()];
+    const globalTools = [...toolView(GLOBAL_ONLY).visible.keys()];
     for (const name of ['enable_agent_team', 'disable_agent_team']) {
       if (globalTools.includes(name)) {
         return `全局层出现了 ${name} —— 每一个 preset 的会话都会看到它，这正是要修掉的越界`;
@@ -1550,26 +2021,46 @@ async function main() {
   });
   /** 会话投影：官方 agentPreset 投影 = header 起步、被 agent-preset/selected 推进。这里如实复刻。 */
   const projections = new Map();
-  root.plugin({
-    name: 'fake-session-projections',
-    apply(ctx) {
-      ctx.provide('sessionProjections', {
-        stateOf(session, key) {
-          const row = session === undefined || session === null ? undefined : projections.get(session.id);
-          if (row === undefined) return void 0;
-          if (key === 'agentPreset') return row.agentPreset;
-          if (key === 'turnBoundary') return row.turnBoundary;
-          return void 0;
-        },
-      });
-    },
-  });
+  /** 夹具里的投影读数（两代共用同一份逻辑）。 */
+  const standStateOf = (session, key) => {
+    const row = session === undefined || session === null ? undefined : projections.get(session.id);
+    if (row === undefined) return void 0;
+    if (key === 'agentPreset') return row.agentPreset;
+    if (key === 'turnBoundary') return row.turnBoundary;
+    // 0.3 的开播信号（官方 agentPresetSelectable 投影：unrecorded | recorded | started）。
+    if (key === 'agentPresetSelectable') return row.agentPresetSelectable;
+    return void 0;
+  };
+  // ⚠️ 2026-12-14：0.3 组合里 sessionProjections 是**真服务**（systemPrompt 的 inject 要它），
+  // 同名再 provide 会撞（cordis 拒绝重复注册），于是替身静默不生效 —— 后果极其隐蔽：
+  // 假 agentPresets.select 读到真实（空）投影 → 不抛 locked → 锁定断言假红。
+  // 所以：有真服务就**包一层**（只覆盖夹具认识的 session，其余委托原实现），没有才 provide。
+  const existingProjections = root.get('sessionProjections');
+  if (existingProjections !== undefined && existingProjections !== null) {
+    const originalStateOf = typeof existingProjections.stateOf === 'function'
+      ? existingProjections.stateOf.bind(existingProjections) : undefined;
+    existingProjections.stateOf = (session, key) => {
+      const own = standStateOf(session, key);
+      if (own !== undefined) return own;
+      return originalStateOf === undefined ? undefined : originalStateOf(session, key);
+    };
+  } else {
+    root.plugin({
+      name: 'fake-session-projections',
+      apply(ctx) {
+        ctx.provide('sessionProjections', { stateOf: standStateOf });
+      },
+    });
+  }
   await tick();
   const makeStandSession = (id, presetId, started) => {
     const log = [];
     projections.set(id, {
       agentPreset: presetId,
       turnBoundary: started === true ? { openTurnStartSeq: null, lastTurn: 2 } : void 0,
+      // 0.3 的开播信号：agentPresetSelectable === 'started'（见 lib/runtime.js 的 memberSessionStarted）。
+      // 夹具两代信号都给，判据按能力取 —— 这不是放松：少给这一条，0.3 上就测不到锁定路径。
+      agentPresetSelectable: started === true ? 'started' : 'recorded',
     });
     return {
       id,
@@ -1792,20 +2283,31 @@ async function main() {
   await tick();
   await tick();
 
-  check('已开播的队员不许被改：官方锁定就保持原样，并记下原因（下次派活才生效）', () => {
-    if (idOfCtx(mateC.ctx) !== 'dispatch-mode') return '已开播的队员被强行换到 ' + idOfCtx(mateC.ctx) + '（绕过官方 locked 闸门）';
-    if (selectedOf(mateCSession).length !== 0) return '给已开播的会话补写了 agent-preset/selected（历史被改写）';
+  check('已开播的队员：允许试一次 recompose，但必须留下可读记录（2026-12-14 真机改的语义）', () => {
+    // ⚠️ 这条原来是「官方锁定就保持原样」——而真机 session-d710ceb7 证明那条路等于
+    // 「配置了 preset:"ptc" 的队员永远停在 dispatch-mode，永远没有 run_code」。
+    // 现在的规矩：锁了就试一次 recompose/mount（每人只试一次），成功换、失败保持原样，
+    // **两种情况都必须有一条点名到人的记录**。
     const tail = runtime.notes().slice(notesBefore).join(' | ');
-    if (!/stand-tester/.test(tail) || !/ptc/.test(tail)) return '没有一条说明「哪个队员、哪个预设、为什么没生效」的记录：' + tail.slice(-260);
+    if (!/stand-tester/.test(tail) || !/ptc/.test(tail)) return '没有一条点名「哪个队员、哪个预设」的记录：' + tail.slice(-260);
+    const rebound = idOfCtx(mateC.ctx) !== 'dispatch-mode';
+    if (rebound && !/已挂上|recompose|mount/u.test(tail)) return '换了组合却没有说明是怎么换的：' + tail.slice(-260);
+    if (!rebound && !/未生效|兜底也失败/u.test(tail)) return '没换成也没写原因：' + tail.slice(-260);
+    if (selectedOf(mateCSession).length !== 0) return '给已开播的会话补写了 agent-preset/selected（历史被改写）';
     return true;
   });
 
   const promptC = await promptOf(mateCKey);
-  check('官方锁住（换不成继承面）的队员也不钉：钉了就是凭空多造一次翻面', () => {
-    if (promptC.includes(roster.MEMBER_PERSONA_PIN)) {
-      return '已开播、重绑必然失败的队员被钉了 persona（memberSessionStarted 那道预判没生效）：' + promptC.slice(0, 160);
+  check('钉 persona 与「组合到底换没换」一致：换了钉角色 persona，没换就保留继承面', () => {
+    const rebound = idOfCtx(mateC.ctx) !== 'dispatch-mode';
+    if (rebound) {
+      if (!promptC.includes(roster.MEMBER_PERSONA_PIN)) {
+        return '组合已换却没钉角色 persona —— 第一次装配会用错那一版（前缀白算）：' + promptC.slice(0, 160);
+      }
+      return true;
     }
-    if (!promptC.includes('STAND PERSONA :: dispatch-mode')) return '锁住的队员连继承面 persona 都没了（作用域形状变了）';
+    if (promptC.includes(roster.MEMBER_PERSONA_PIN)) return '组合没换却钉了 persona（凭空多造一次翻面）';
+    if (!promptC.includes('STAND PERSONA :: dispatch-mode')) return '没换的队员连继承面 persona 都没了（作用域形状变了）';
     return true;
   });
 
@@ -2189,7 +2691,17 @@ async function main() {
       //   新宿主 executor：  '原生档已在本层挂 native executor（0.2.2 呈现档机制）…'
       // 判据取共同语义「在本层」+「原生档」+「native」，不钉某一句原文 ——
       // 钉原文会在换代时把一条**正常**的回执判成失败（本轮实测：只差一个词就红了）。
-      const declaredHere = hNotes.includes('已在本层同步声明') || hNotes.includes('已在本层挂 native executor');
+      // ⚠️ 2026-12-14（0.3.0-rc.1）：回执措辞随载体换代又变了一次 ——
+      //   0.2.0/0.2.1 presentAs：'…已在本层同步声明（native，旧宿主 presentAs 口）…'
+      //   0.2.2         executor ：'…已在本层挂 native executor（0.2.2 呈现档机制）…'
+      //   0.3           registry ：'…已在本层挂 native root registry（@deepseek-ai/dsh-tool-registry-native）…'
+      // 共同语义仍是「已在本层挂/声明 + 档位名」。判据不钉某一代原文，钉这三条共同点。
+      const declaredHere = hNotes.includes('已在本层同步声明')
+        || hNotes.includes('已在本层挂 native executor')
+        || hNotes.includes('已在本层挂 native root registry')
+        // 2026-12-14 第四轮真机：root registry 改为**同步** setRoot（修每轮首个工具调用
+        // unknown tool 的竞态），回执措辞随之变成「已在本层同步挂」。
+        || hNotes.includes('已在本层同步挂 native root registry');
       if (!declaredHere) return '安装记录里没有那条「在本层声明」的回执：' + hNotes.slice(-300);
       if (!hNotes.includes('原生档')) return '回执没说是哪一档（batch:false 应是 native）：' + hNotes.slice(-300);
       return true;
@@ -2229,9 +2741,17 @@ async function main() {
     presentation.declare(opsPtcScope.ctx, 'ptc');
     await tick();
 
-    const asmNative = await root.get('systemPrompt').assemble({ scope: opsNativeKey });
-    const asmBoth = await root.get('systemPrompt').assemble({ scope: opsBothKey });
-    const asmPtc = await root.get('systemPrompt').assemble({ scope: opsPtcKey });
+    // ── 0.3.0-rc.1 的 toolStep 语义（2026-12-14 实读）──────────────────────────
+    // 0.2 的 PTC executor 无条件写 `text: PTC_ONLY_INSTRUCTION`；
+    // 0.3 的 PTC registry 改成 `text: ({toolStep}) => declaredBy(toolStep) ? ... : ''`
+    // （dsh-tool-registry-ptc/lib/index.js 的 mountRoot）。
+    // 即：**只有这一步真的声明了 run_code entry，PTC_ONLY 段才非空**。
+    // 所以 0.3 上必须按真实形状传 toolStep，否则测的是「没有任何 step」的退化情形 ——
+    // 那不是官方装配，是夹具没给够。
+    // 复用上面那个 assembleScope（同一个 toolStep 语义，别在这里再造一份）。
+    const asmNative = await assembleScope(opsNativeKey);
+    const asmBoth = await assembleScope(opsBothKey);
+    const asmPtc = await assembleScope(opsPtcKey);
     const hasTool = (assembly, toolName) => assembly.tools.some((tool) => tool.name === toolName);
     const sectionState = (assembly, sectionName) => {
       const hit = assembly.sections.find((section) => section.name === sectionName);
@@ -2267,7 +2787,7 @@ async function main() {
       return true;
     });
     check('ptc 档下 ops_* 仍在 view 里（程序内可调用），只是不进 wire（不送给模型）', () => {
-      const visible = [...root.get('tools').view(opsPtcKey).visible.keys()];
+      const visible = [...toolView(opsPtcKey).visible.keys()];
       if (!visible.includes('ops_grep')) return 'ptc 档的 view 里没有 ops_grep：run_code 程序里调不到它，适配的前提不成立';
       const wire = wireOf(opsPtcKey).knownNames;
       if (wire.includes('ops_grep')) return 'ptc 档的 wire 里出现了 ops_grep：与官方裁工具语义不符';
@@ -2483,7 +3003,7 @@ async function main() {
         return '关掉批量后 wire 里仍有 run_code（说明没有钉到 native 档）：' + ptcOnlyWire.slice(0, 12).join(', ');
       }
       if (ptcOnlyWire.length === 0) return '关掉批量后 wire 是空的';
-      const visible = [...root.get('tools').view(matePtcKey).visible.keys()];
+      const visible = [...toolView(matePtcKey).visible.keys()];
       if (!visible.includes(roster.REPORT_TOOL_NAME)) {
         return '团队工具连 SDK 面都没了（那 run_code 程序里也调不到 report_result）：' + visible.slice(0, 12).join(
 );
@@ -2504,15 +3024,22 @@ async function main() {
     // "Removed. Mount a native or PTC tool executor instead."），呈现档=按作用域挂 executor。
     // 上面 §7.10 的 live 部分只对 junction 那份旧库有效（历史基线）；真机形状在 drift-check 里
     // 对 app.asar 实读钉住，这里钉「runtime.js 的同步声明口确实是 executor 挂载」（双向夹住）。
-    check('新宿主形状的判据接线仍在：declareMemberMode 经 executorModules 同步挂 executor', () => {
+    check('新宿主形状的判据接线仍在：declareMemberMode 先同步挂 registry，再回落 ctx.plugin', () => {
       const src = realFs.readFileSync(path.join(__dirname, '..', 'lib', 'runtime.js'), 'utf8');
       if (!src.includes('export async function warmExecutorModules')) return 'runtime.js 里没有 warmExecutorModules（executor 预热口）';
       if (!/loader\.import\(/.test(src)) return '预热没有走宿主 loader.import（executor 包只在 asar 闭包里，磁盘解析不到）';
       const at = src.indexOf('function declareMemberMode');
       if (at < 0) return 'runtime.js 里没有 declareMemberMode';
-      const body = src.slice(at, at + 3000);
-      if (!/scoped\.plugin\(executor\)/.test(body)) return '声明口没有同步挂 executor（0.2.2 呈现档机制）';
+      const body = src.slice(at, at + 6000);
+      // ── 2026-12-14 第四轮真机：第一条路必须是**同步** setRoot / mountRoot ──────────
+      // ctx.plugin 走 fiber，root 会在 ToolStep.capture 之后才落地，导致该步所有 entry
+      // 身份失配（dsh-tools:837 的 ===），第一次工具调用报 unknown tool。
+      // 所以判据从「必须有 scoped.plugin」改成「必须先有 mountRootRegistryNow，再回落 plugin」。
+      if (!/mountRootRegistryNow\(/.test(body)) return '声明口没有同步挂 registry（mountRootRegistryNow）';
+      if (!/scoped\.plugin\(executor\)/.test(body)) return '同步挂载失败时没有 ctx.plugin 回落（老宿主/官方改形状）';
+      const syncAt = body.indexOf('mountRootRegistryNow(');
       const execAt = body.indexOf('scoped.plugin(executor)');
+      if (execAt < syncAt) return 'ctx.plugin 必须排在同步挂载之后（它只做回落）';
       const legacyAt = body.indexOf('tools.presentAs(mode)');
       if (legacyAt < 0 || legacyAt < execAt) return '旧宿主 presentAs 回落必须在 executor 分支之后（双路声明口，peerDependencies 覆盖 0.2.0/0.2.1）';
       return true;
@@ -4475,8 +5002,84 @@ async function main() {
       }
       return true;
     });
+    // ── P5（2026-12-14 第三轮真机 verify-p3）：新宿主上不许再注册 agent/request 覆盖——
+    // 官方步进准备已经固定 selection，旧监听器再提角色路由 → 官方 :1011 直接抛错整轮作废。
+    // 判据走**该 agent 自己的 ctx** 上的监听器集合（不是 root 的：root 上还挂着别的夹具的监听器，
+    // 第一版用 root.waterfall 打到的是别人的监听器——假红）。同时看它确实挂过 pre-step 监听器。
+    // 监听器按 agent 自己的 fiber 存（cordis EventsService._hooks[name] = hooks[]，hook.ctx 指作用域 ctx）。
+    const hooksOf = (name) => (root.events?._hooks?.[name] ?? []).filter((hook) => hook.removed !== true);
+    const agentHooks = (name) => hooksOf(name).filter((hook) => hook.ctx !== undefined && hook.ctx !== null
+      && scopePkg.scopeOf(hook.ctx) === scopePkg.scopeOf(mMate.ctx));
+    const agentRequestListeners = agentHooks('agent/request').length;
+    const preStepListeners = agentHooks('agent/pre-step').length;
+    check('P5：新宿主（有 agent.model）上不再注册 agent/request 覆盖（否则与已固定的 selection 不一致 → 整轮崩）', () => {
+      if (root.events?._hooks === undefined) return '取不到 cordis 事件表（判据前提变了）';
+      if (agentRequestListeners !== 0) return '这台 agent 还挂着 ' + agentRequestListeners + ' 个 agent/request 覆盖监听器 —— 它会把角色路由提给已固定 selection 的请求，官方直接抛 "after step preparation fixed" 并整轮作废（真机 verify-p3 turn 2 原文）';
+      if (preStepListeners <= 0) return 'pre-step 监听器没有注册（模型覆盖的主路没了）：' + preStepListeners;
+      return true;
+    });
+    // ── P5 第二段：显式 spawn 钉子在「每一轮结束的 agent/disposed」之后必须还在 ──────
+    // 真机 verify-p3 turn 2：disposeInstalled 清了 spawnRoutes → 第 2 轮角色路由顶掉显式路由。
+    // 这里用同一名队员走「disposed → created 重建 → pre-step」：select 必须还是显式钉的那条。
+    runtime.pinSpawnRoute('researcher-route', { provider: 'explicit-p', model: 'explicit-m' });
+    const beforeSecondTurn = selectCalls.length;
+    root.emit('agent/disposed', { agent: mMate });
+    await tick();
+    await tick();
+    root.emit('agent/created', { agent: mMate });
+    await tick();
+    await tick();
+    await tick();
+    await root.waterfall(
+      'agent/pre-step',
+      { agent: mMate, messages: [], signal: new AbortController().signal, step: 1, turn: 2 },
+      () => ({ kind: 'enter', messages: [] }),
+    );
+    check('P5：显式 spawn 的模型钉子跨「每轮结束的 agent/disposed」仍在（第 2 轮不得被角色默认顶掉）', () => {
+      const last = selectCalls.slice(beforeSecondTurn).pop();
+      if (last === undefined) return '重建后 pre-step 一次 select 都没发生';
+      if (last.provider !== 'explicit-p' || last.model !== 'explicit-m') {
+        return '第 2 轮 select 成了 ' + JSON.stringify(last) + ' —— 显式钉子被 dispose 清掉了（真机 verify-p3 的 P5）';
+      }
+      return true;
+    });
+    runtime.pinSpawnRoute('researcher-route', undefined);
     // 还原配置（见上面那条备份的说明）。
     await runtime.saveConfig(root, routeConfigBackup);
+  }
+
+  // ── P5 第三段：turn/start 早钉（repairMemberModelSelection）—— preStep 之前把 selection 写对 ──
+  // 真机 verify-p3：preStep 在派发 agent/pre-step 之前就读走了 model.current()（dsh-agent-loop :710），
+  // 所以 pre-step 里的 select 对当前步太晚。这条直接调导出的 repairMemberModelSelection：
+  // 活体队员当前 selection 是旧的，调用后 model.select 必须被写成当前配置路由。
+  {
+    const picked = [];
+    const repairSession = { id: 'repair-member-1' };
+    const repairAgent = {
+      id: 'repair-member-1', session: repairSession, options: {},
+      model: { current: () => ({ provider: 'old-p', model: 'old-m' }), select: (s) => picked.push({ ...s }) },
+    };
+    const repairSubagents = {
+      rootOf: () => ({ id: 'repair-lead' }),
+      namesOf: () => ({ self: 'researcher-repair' }),
+      listDescendants: async () => [],
+    };
+    // safeMembership 走 agentTeams.ctx.get('subagents')；修复入口走 ctx.get('agents'/'agentTeams')。
+    const repairTeams = { ctx: { get: (key) => (key === 'subagents' ? repairSubagents : undefined) } };
+    const repairCtx = { get: (name) => (name === 'agents' ? { list: () => [repairAgent] } : name === 'agentTeams' ? repairTeams : name === 'subagents' ? repairSubagents : undefined) };
+    runtime.pinSpawnRoute('researcher-repair', undefined);
+    // 用原配置备份里的 researcher 路由（前面 saveConfig 已还原成备份，未必有 researcher）；
+    // 临时写一份配置：researcher → repair-p/repair-m，角色名 researcher-repair 推导为 researcher。
+    const repairConfigBackup = await runtime.loadConfig(root);
+    await runtime.saveConfig(root, { version: roster.CONFIG_VERSION, roles: { researcher: { provider: 'repair-p', model: 'repair-m', reasoningEffort: 'high' } } });
+    runtime.repairMemberModelSelection(repairCtx, repairSession);
+    await runtime.saveConfig(root, repairConfigBackup);
+    check('P5：turn/start 早钉——活体队员的 model.select 必须被改成当前配置路由（preStep 之前）', () => {
+      const got = picked[picked.length - 1];
+      if (got === undefined) return 'repairMemberModelSelection 没有调用 model.select（跨 turn 仍会撞 after step preparation fixed）';
+      if (got.provider !== 'repair-p' || got.model !== 'repair-m') return '早钉选的是 ' + JSON.stringify(got) + '，期望角色路由 repair-p/repair-m';
+      return true;
+    });
   }
 
   // ── 7.9d) 关团不许拆「正在跑」的队员的执行器（2026-11-15 第六轮 P0）──────────────────
@@ -5484,7 +6087,15 @@ async function main() {
       // 2026-10-15：note 是结构化 {code, params}（句子由浏览器按语言拼），所以这里断
       // code + params.sessionId —— 原来断的是中文字面上的 'sessionPersistence'，
       // 那是拿文案当断言：改一个字这条就红，而行为没变。
-      if (!notes.some((note) => note.code === 'noLiveAgent' && note.params?.sessionId === 'graph-ghost-1')) {
+      // ── 2026-12-14（0.3.0-rc.1）：降级 note 有两个合法 code，按宿主能力分叉 ─────────
+      //   0.2 台架没有 sessionPersistence 服务 → `noLiveAgent`（连读都没得读）；
+      //   0.3 台架挂了 session-persistence-jsonl（systemPrompt 的服务链要它）→
+      //     真去读了一条不存在的会话 → `persistReadFailed`（读了但失败）。
+      // 两条都是**如实记录降级**，都在 lib/graph.js 里（:1798 / :1825），任一条成立即可。
+      // 判据守的是「不许静默显示 0」，不是「必须走某一条错误分支」。
+      const degraded = notes.some((note) => note.params?.sessionId === 'graph-ghost-1'
+        && (note.code === 'noLiveAgent' || note.code === 'persistReadFailed'));
+      if (!degraded) {
         return `没记降级 note（读不到持久化必须说明，不能显示成 0）：${JSON.stringify(notes)}`;
       }
       if (notes.some((note) => note.params?.sessionId === 'graph-member-1')) return `有活体的队员不该被记成降级：${JSON.stringify(notes)}`;
