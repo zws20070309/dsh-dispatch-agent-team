@@ -39,6 +39,13 @@ MAINTAINER-NOTES.md
 /docs/reviews/
 # 本机适配审计/路线图（同样含真实会话 id、本机路径与真机取证；只在本机查阅）
 DSH-*-适配审计*.md
+# 内部审查/取证报告：不进仓库（含真实会话 id、本机路径、真机取证过程与真实模型账号名）。
+# 2026-12-15 用户裁决：「仓库里面不要这些审查的报告之类的文件」。
+WORKSPACE-DEEP-AUDIT*.md
+VERIFICATION-*.md
+INCIDENT-*.md
+# 本机量化取证报告（CPU/延迟/缓存前缀的实测数字，含真实会话数据）
+/measure/
 # NVIDIA 驱动日志残留（进程 cwd 落在本目录时会自动生成）
 /NVIDIA Corporation/
 # ops_batch 的审计存根：dsh-ops 原生 worker 自己写的 job manifest，由

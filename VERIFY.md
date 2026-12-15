@@ -170,4 +170,4 @@ node tools/history-audit.cjs --verified       # 列出 Verified: none 与无戳�
 node tools/history-audit.cjs --verified 20    # 只看最近 20 条
 ```
 
-这是 observe 模式：查询只报告，不拦截。来源：VERIFICATION-PROPOSALS-2026-11-28.md P1-G。
+这是 observe 模式：查询只报告，不拦截。来源：内部验证提案 P1-G。

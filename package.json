@@ -31,7 +31,7 @@
     "icon-180.png",
     "README.md",
     "INTERFACES.md",
-    "INCIDENT-2026-10-09-managed-block.md"
+    "VERIFY.md"
   ],
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0",

@@ -109,7 +109,7 @@ const FILES = [
   'tools/client-smoke-test.cjs',
   // 2026-12-07：共享任务板的「真实数据 + 真实源码」渲染闸门（已安装副本里也要能跑）。
   'tools/taskboard-render.cjs',
-  // 2026-12-07：工作区实时性/内容缺口的只读取证工具（WORKSPACE-DEEP-AUDIT 里所有数字的来源）。
+  // 2026-12-07：工作区实时性/内容缺口的只读取证工具（内部审计稿 里所有数字的来源）。
   'tools/workspace-audit.cjs',
   // 2026-12-07：画布角标实时的端到端闸门（真实函数源码 + 官方 transient 形状）。
   'tools/live-activity-e2e.cjs',
@@ -129,7 +129,6 @@ const FILES = [
   // 少了它们，已安装副本里会留着一份**过期的 README**，看起来像源码没同步成功。
   'README.md',
   'INTERFACES.md',
-  'INCIDENT-2026-10-09-managed-block.md',
   'VERIFY.md',
 ];
 

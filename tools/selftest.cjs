@@ -3868,11 +3868,22 @@ function functionBodyOf(source, needle) {
     assert.ok(tip.includes('flatText(task.id)') && tip.includes('flatText(task.subject)'),
       'tasksOf 没走 flatText（标题里的换行会进悬停提示）');
   });
-  await check('工作区审计文档：里面引用的命令与工具必须真实存在（文档不许引用不存在的脚本）', async () => {
+  await check('内部审查报告不进仓库；本机若留着一份，它引用的脚本/测量报告必须真实存在', async () => {
     const fs = require('node:fs');
     const path = require('node:path');
+    // ── ① 仓库**不许跟踪**内部审查/取证报告（2026-12-15 用户裁决）────────────────
+    // 原话：「仓库里面不要这些审查的报告之类的文件」。它们含真实会话 id、本机路径、
+    // 真机取证过程与真实模型账号名，属于维护者笔记而不是对外文档。
+    // 判据落在 .gitignore 上（而不是 git ls-files）：这条闸门不要求跑的时候有 git。
+    const gitignore = fs.readFileSync(path.join(PLUGIN_DIR, '.gitignore'), 'utf8');
+    for (const pattern of ['WORKSPACE-DEEP-AUDIT*.md', 'VERIFICATION-*.md', 'INCIDENT-*.md']) {
+      assert.ok(gitignore.includes(pattern),
+        '.gitignore 少了 ' + pattern + '：内部审查报告会被重新加进仓库（用户明确要求不要）');
+    }
+    // ── ② 本机维护者若还留着这份审计稿，继续核它的引用是否都真实存在 ──────────
+    // 它不是仓库文件了，所以**缺席是正常的**（别人克隆下来一定没有）。
     const docPath = path.join(PLUGIN_DIR, 'WORKSPACE-DEEP-AUDIT-2026-12-07.md');
-    assert.ok(fs.existsSync(docPath), 'WORKSPACE-DEEP-AUDIT-2026-12-07.md 不在仓库根（用户要求放到工作区里）');
+    if (!fs.existsSync(docPath)) return true;
     const doc = fs.readFileSync(docPath, 'utf8');
     const cmds = [...doc.matchAll(/node (tools\/[\w-]+\.(?:cjs|mjs))/g)].map((m) => m[1]);
     // ① **先**核「引用的脚本真实存在」：这是最根本的一条（文档指向不存在的文件 =
@@ -4067,7 +4078,7 @@ function functionBodyOf(source, needle) {
   });
 
   await check('verify 技能：SKILL.md 合法、能注册进目录、且 preset 那两行没被拆掉（P1-C）', async () => {
-    // ── 为什么（VERIFICATION-PROPOSALS P1-C）──────────────────────────────────
+    // ── 为什么（内部验证提案 P1-C）──────────────────────────────────
     // VERIFY.md 内容早就写好了，但原文是「把下面整段贴给 Lead」——要求**人类**手动粘贴。
     // 模型不会自己去读它。技能是懒加载的（目录里只有 name+description），
     // 所以搬进技能 = 把固定前缀成本变成按需成本，这是本插件提示词预算困境的根本解法。
@@ -4143,7 +4154,7 @@ function functionBodyOf(source, needle) {
   });
 
   await check('冻结验收文件：路径级守卫的语义、边界与接线（P0-A）', async () => {
-    // ── 为什么（VERIFICATION-PROPOSALS P0-A）──────────────────────────────────
+    // ── 为什么（内部验证提案 P0-A）──────────────────────────────────
     // 文章最硬的一条：If a change can modify the check that judges it, the check is broken.
     // 此前本插件只有**纪律**（队员卡「冻结的验收文件只读」），而 playbook 自己就承认
     // 那「不是工具面的硬限制」。所以这里把判据搬进 tools.guard（宿主唯一能拦 own 层的口子）。
@@ -4317,7 +4328,7 @@ function functionBodyOf(source, needle) {
   });
 
   await check('不变量：文本截断/有界渲染在**生成式输入**下永不劈开代理对、永不超界（P1-D）', async () => {
-    // ── 为什么用生成式输入（VERIFICATION-PROPOSALS P1-D）───────────────────────
+    // ── 为什么用生成式输入（内部验证提案 P1-D）───────────────────────
     // 文章：Property libraries keep agents honest by using edge cases that arent created
     // with the same bias as the agent that created the original code.
     // 本仓库的固定样例带着作者的偏置：我写样例时想的正是我以为的实现，
@@ -4399,7 +4410,7 @@ function functionBodyOf(source, needle) {
   });
 
   await check('章节指针：指向 INTERFACES / README 的 §N 必须仍然存在（P2-J，剪枝的缺口）', () => {
-    // ── 为什么（VERIFICATION-PROPOSALS P2-J）──────────────────────────────────
+    // ── 为什么（内部验证提案 P2-J）──────────────────────────────────
     // 行号指针有闸门（本轮之前就有，±8 行窗口），**章节指针没有** ——
     // INTERFACES.md:1355-1356 自己写着「我最初犯的『见 §6』是章节指针，不在它覆盖内」，
     // 而那一处已经悬空过了。文章说「Rules need cleaning up too」，
@@ -9413,7 +9424,7 @@ function functionBodyOf(source, needle) {
 
   // ── 2026-12-07：把「宿主已经算好、前端没画」的那批数据全部上墙 ─────────────────
   // 这一组钉的是本轮新增的**每一条**改动，每条都能被一次变异打红（见 tools/ 下
-  // .probe-tmp/mutate-*.cjs 的做法：本轮变异清单写在 WORKSPACE-DEEP-AUDIT 的 §11）。
+  // .probe-tmp/mutate-*.cjs 的做法：本轮变异清单写在 内部审计稿 的 §11）。
   await check('工作区 2026-12-07 批次：agent-message 进对话、占比条、文件计数、任务标记、指纹全字段', () => {
     const gsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'graph.js'), 'utf8');
     const rsrc = readFileSync(path.join(PLUGIN_DIR, 'lib', 'runtime.js'), 'utf8');

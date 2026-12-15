@@ -263,7 +263,7 @@ function sectionFields() {
   console.log('前端一次都没读过的:', unused.length === 0 ? '（无）' : unused.join(', '));
   console.log('');
   if (unused.length > 0) {
-    console.log('这些是「宿主已经算好、前端还没画」的现成料（见 WORKSPACE-DEEP-AUDIT 的 §5.1）。');
+    console.log('这些是「宿主已经算好、前端还没画」的现成料（见 内部审计稿 的 §5.1）。');
     console.log('');
   }
   const opsInIndex = [...fs.readFileSync(path.join(ROOT, 'lib', 'index.js'), 'utf8')

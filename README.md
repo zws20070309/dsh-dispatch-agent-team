@@ -307,6 +307,10 @@ rc.2 及更早的宿主没有这个方法，插件会跳过同步（那边本来
 「本作用域自己的注册无条件覆盖继承面」（`dsh-tools/src/index.ts:219-225`）。
 所以调度模式里你看到的永远是本插件这套（角色编制、队员分工、模型/强度覆盖）。
 
+> 遇到「Team 暂不可用」或 `tool "x" is already registered in this scope`：
+> 跑一次 `node tools/repair.cjs --apply` 再重启 DSH。它负责把官方那一行关掉
+> （`tools/repair.cjs` 是只读体检，带 `--apply` 才会写盘）。
+
 同理，官方那段 `team:policy`（Team Lead 方法论）也进不来：本插件在调度模式的
 preset 作用域里注册了一个**同名空段**把它盖掉（官方语义：scoped section shadows
 global，`dsh-system-prompt/src/index.ts:477-483`）。
@@ -819,7 +823,6 @@ node tools/client-smoke-test.cjs
 |---|---|
 | [`INTERFACES.md`](./INTERFACES.md) | **改代码之前必读**。实现契约、精确 API 签名、官方行为实测记录（`agent/request` waterfall 形状、`ctx.webServer.register`、`plugins.bundle.config` 槽位契约），以及一份逐条标注「原文哪里错了」的勘误表 |
 | [`VERIFY.md`](./VERIFY.md) | **改完之后怎么证明它真的能用**。先决条件（含"必须重启"）、两档工具面、验收提示词、判过标准 |
-| [`INCIDENT-2026-10-09-managed-block.md`](./INCIDENT-2026-10-09-managed-block.md) | 遇到「Team 暂不可用」或 `tool "x" is already registered` 时读。一次真实事故的完整因果链与修法 |
 
 ---
 

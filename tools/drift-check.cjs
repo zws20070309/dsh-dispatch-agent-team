@@ -1341,7 +1341,7 @@ check('dsh-tools 仍提供 restrict() 且仍是「只过滤继承面」的语义
 });
 
 // ── 10f-4) P1-E 差分：测试依赖（junction）与运行依赖（asar）的承重函数必须等价 ─────────────
-// 命题来源：VERIFICATION-PROPOSALS-2026-11-28.md P1-E。integration-test 跑的是 junction 那份
+// 命题来源：内部验证提案 P1-E。integration-test 跑的是 junction 那份
 // （版本透明化里已经写明"不是同一份代码"），而桌面端真正执行的是 asar 里那份。这两份对**承重
 // 函数**必须等价——否则 integration 的 PASS 对运行版不成立。
 // 口径（诚实边界，照提案原文）：这是**文本差分**，证明"实现没变"，不证明"行为相同"。真正的行为
