@@ -3015,7 +3015,13 @@ check('控制面注册在 preset 子树（不是宿主平面），且没有 /tea
       }
       // ③ 挂载口：0.3 走 mountRoot()（→ ctx.tools.setRoot），0.2 走 setExecutor。
       if (batchExecNative === '') return '读不到 native 呈现档包（tool-registry-native / tool-executor-native）';
-      const patchable = batchExecNative.includes('setRoot(new NativeToolRegistry())')
+      // 2026-12-20（0.3.0-rc.2 实读 dsh-tool-registry-native/lib/index.js:17-29）：
+      // rc.2 把「一步构造并挂载」拆成了两步 —— `const root = new NativeToolRegistry()` +
+      // `ctx.tools.setRoot(root)`（带 allow 配置时 setRoot 一个包装对象）。语义完全相同
+      // （仍是 native root registry、仍走 setRoot），旧字符串只认合并写法，于是一次假红。
+      const patchable = (batchExecNative.includes('new NativeToolRegistry()')
+          && batchExecNative.includes('setRoot('))
+        || batchExecNative.includes('setRoot(new NativeToolRegistry())')
         || batchExecNative.includes('setExecutor');
       if (!patchable) return 'native 包既不调 setRoot（0.3）也不调 setExecutor（0.2）—— 挂载机制变了';
       return true;

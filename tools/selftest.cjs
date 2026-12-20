@@ -1040,7 +1040,7 @@ function functionBodyOf(source, needle) {
     assert.ok(both[2].diagnostics[0] === roster.TRUNCATED_DIAGNOSTIC);
   });
 
-  await check('队员卡必须说明「团队工具在 run_code 里、顶层没有它们」（第八/九轮真机）', async () => {
+  await check('队员卡必须说明「团队工具按呈现档调用（PTC 在 run_code、native 在顶层）」（第八/九轮真机 + 2026-12-20 session-2581ba51）', async () => {
     // 真机依据（2026-11-15 第八轮 session-987dedcf）：三个队员**全部**在第一步直接调了
     // list_agents，拿到 Error: unknown tool "list_agents"，第二步才靠 run_code 自纠。
     //
@@ -1051,13 +1051,17 @@ function functionBodyOf(source, needle) {
     // 所以「第一步清单是继承档」在修复之后**已经不再成立**，不能再当事实钉着：
     // 钉下去只会让卡片对队员撒谎。
     //
-    // 真正要钉的是**不会随实现变化**的那条：团队工具不是顶层工具，只能经 run_code 调，
-    // 硬试会得到 unknown tool。这条在任何呈现档下都成立。
+    // 真正要钉的是**不会随实现变化**的那条：团队工具的调用面随呈现档变 ——
+    // PTC 档只能经 run_code 调（硬试顶层会得到 unknown tool），native 档则顶层直调。
+    // 2026-12-20 真机 session-2581ba51：scribe-context / builder-cn-paper / tester-repro /
+    // integrator-registry / refiner-docs 都是 native 档（runCode:false），顶级 report_result
+    // 与 team_task_update 直调成功 —— 旧卡片「顶层没有它们」对这半边队员是假话。
     const playbook = await load('playbook.js');
     const card = playbook.TEAMMATE_CARD;
-    assert.ok(card.includes('run_code'), '队员卡必须提到 run_code（那是队员唯一能直接调的工具）');
+    assert.ok(card.includes('run_code'), '队员卡必须提到 run_code（PTC 档的唯一直接入口）');
     assert.ok(card.includes('tools.'), '队员卡必须说明团队工具怎么调（tools.<名字>，在 run_code 里）');
     assert.ok(/unknown tool/.test(card), '必须点出硬试的实际后果（unknown tool），这是它自纠的依据');
+    assert.ok(/native/.test(card) && /PTC/.test(card), '必须同时说明 native 档顶层直调（否则 native 队员会以为要去找 run_code）');
     // 反向：卡片**不许**再断言「第一步的清单是继承档」—— 修复之后那是假的。
     assert.ok(
       !card.includes('第一步的清单是继承档'),
@@ -7184,7 +7188,7 @@ function functionBodyOf(source, needle) {
     // 文章那句「If your tests are slow, the agent will do fewer tests across batches」正是指这个。
     //
     // 改成走真机语义里那条**瞬时分枝**：没有任何其他活跃队员时，wait_agent 不进真实等待，
-    // 直接回 noProgress（lib/tools.js:2971）。这样既不用改 timeout 下限，
+    // 直接回 noProgress（lib/tools.js:2994）。这样既不用改 timeout 下限，
     // 又把这条闸门从「等 10 秒」变成「断言那条分支」，覆盖反而更准。
     const noPeerSubagents = {
       rootOf: subagents.rootOf,
@@ -8815,6 +8819,75 @@ function functionBodyOf(source, needle) {
       '要如实说明这是历史快照（结构化 code）：' + JSON.stringify(g.notes));
   });
 
+  await check('历史团队任务板：投影只有 tasks、没有 members 时也要恢复任务与队员（2026-12-20 session-2581ba51）', async () => {
+    // 真机现场：团队结束后官方投影是 { tasks: 21, members: 缺省 }，而
+    // agentTeams.listTasks(合成 lead) 必抛 "subagent tree access requires the exact live caller"
+    // （宿主 rootOf 要求 ctx.agents.get(caller.id) === caller）。旧代码因此显示
+    // 「共享任务 0 + 读不到任务板：subagent tree access requires the exact live caller」。
+    graph.resetColdLogCacheForTest();
+    const runtimeMod = await load('runtime.js');
+    const LEAD = 'session-history-board-lead';
+    const A = 'history-board-a';
+    const B = 'history-board-b';
+    const leadEvents = [
+      { type: 'subagent/catalog', seq: 0, time: 1, data: { version: 3, childId: A, name: 'builder-a', mode: 'continuable' } },
+      { type: 'subagent/catalog', seq: 1, time: 2, data: { version: 3, childId: B, name: 'builder-b', mode: 'continuable' } },
+      { type: 'team/task', seq: 2, time: 3, data: { task: { id: 'task-1', revision: 2, subject: 'A', description: '', status: 'completed', ownerId: A, ownerName: 'builder-a', blockedBy: [], writeScopes: ['a.md'] } } },
+      { type: 'team/task', seq: 3, time: 4, data: { task: { id: 'task-2', revision: 1, subject: 'B', description: '', status: 'pending', ownerId: undefined, ownerName: undefined, blockedBy: ['task-1'], writeScopes: ['b.md'] } } },
+    ];
+    const persistence = {
+      open: async (id) => {
+        const key = String(id);
+        return {
+          header: { type: 'session', id: key === LEAD ? LEAD : String(id) },
+          inheritedEventCount: 0,
+          read: async () => ({ events: key === LEAD ? leadEvents : [] }),
+          close: async () => {},
+        };
+      },
+    };
+    const projection = {
+      values: {
+        agentTeam: {
+          // 成员行缺省 —— 与 session-2581ba51 的投影缓存逐字一致。
+          tasks: leadEvents.filter((e) => e.type === 'team/task').map((e) => e.data.task),
+        },
+      },
+    };
+    const ctx = {
+      agents: { list: () => [], get: () => undefined },
+      get: (name) => (name === 'sessionPersistence' ? persistence
+        : name === 'sessionProjectionCache' ? { cachedSnapshot: () => projection } : undefined),
+    };
+    const agentTeams = {
+      listMembers: () => { throw new Error('TEAM_NOT_MEMBER'); },
+      listTasks: () => { throw new Error('subagent tree access requires the exact live caller'); },
+    };
+    const found = await runtimeMod.leadForSession(ctx, LEAD);
+    assert.equal(found.ok, true, 'Lead 会话历史快照应能打开：' + JSON.stringify(found));
+    assert.equal(found.historyOnly, true);
+    const g = await graph.collectGraph({ ctx, agentTeams, leadAgent: found.lead, isTeamEnabled: () => true });
+    assert.equal(g.ok, true, JSON.stringify(g));
+    assert.equal(g.graph.tasks.length, 2, '投影里的 2 条任务必须恢复：' + JSON.stringify(g.graph.tasks));
+    assert.equal(g.graph.tasks.find((t) => t.id === 'task-2').ready, true, 'task-2 依赖已完成的 task-1，应标可开工');
+    const names = g.graph.nodes.map((n) => n.name).sort().join(',');
+    assert.ok(names.includes('builder-a') && names.includes('builder-b'), 'subagent/catalog 里的队员没恢复：' + names);
+    assert.ok(!g.notes.some((n) => n.code === 'tasksReadFailed'),
+      '历史快照不该再问域服务（必抛 UNAUTHORIZED）：' + JSON.stringify(g.notes));
+    assert.ok(g.notes.some((n) => n.code === 'recoveredTasksFromProjection'), '要如实说明任务来自投影快照');
+    // 投影连任务都没有时：按 Lead 日志的 team/task 事件折（与 taskboard-render.cjs 同一折法）。
+    const ctxNoProjection = {
+      agents: { list: () => [], get: () => undefined },
+      get: (name) => (name === 'sessionPersistence' ? persistence
+        : name === 'sessionProjectionCache' ? { cachedSnapshot: () => ({ values: {} }) } : undefined),
+    };
+    const g2 = await graph.collectGraph({
+      ctx: ctxNoProjection, agentTeams: undefined, leadAgent: { id: LEAD, historyOnly: true }, isTeamEnabled: () => true,
+    });
+    assert.equal(g2.graph.tasks.length, 2, '日志里的 team/task 事件必须能折出任务：' + JSON.stringify(g2.notes));
+    assert.ok(g2.notes.some((n) => n.code === 'tasksFromLog'), '要如实说明任务来自日志账本');
+  });
+
   await check('collectGraph：刚派出的队员不能因本地账本未登记而被跳过（用户报的实时更新问题）', async () => {
     // 用户原话（2026-10-08）：「我在只有两个队员的时候点进去工作区，他又派了一个队员，
     // 但是工作区没有同时及时更新……还是只能看到两个队员，重进才能看到三个」。
@@ -9245,6 +9318,29 @@ function functionBodyOf(source, needle) {
         status: 'completed', summary: 's', evidence: ['e'], acceptance: 'npm test 12/12', unresolved: [real],
       }), /未决项/u, '「' + real + '」是真未决项，必须仍然拦');
     }
+  });
+
+  await check('acceptance 里如实写「某项未运行」不能把整份 completed 判成没验收（2026-12-20 session-2581ba51）', async () => {
+    // 现场：frontier-auditor 的主验收是「产物写入后 read 回读 total 255 行 / 16853 字节」，
+    // 文末如实写「未运行论文编译与出图（写域仅限本审计文件）」——旧正则命中「未运行」，
+    // 整份报告被判成「验收没跑」，它只能删掉这句真实限制才通过。
+    const toolsMod = await load('tools.js');
+    const ok = toolsMod.validateReport({
+      status: 'completed',
+      summary: '审计完成，产物已回读',
+      evidence: ['read 回读 255 行'],
+      acceptance: [
+        '本任务无既有测试套件；验收以产物存在 + 自检命令为准：',
+        '产物写入后 `read` 回读：total 255 行、16853 字节',
+        '未运行论文编译与出图（写域仅限本审计文件）',
+      ].join('\n'),
+      unresolved: [],
+    });
+    assert.ok(ok.acceptance.includes('未运行'), '如实披露的「未运行」不该被删掉');
+    // 负对照：整段只有「没跑」仍然必须拒绝（不能为了修误伤把闸门放空）。
+    assert.throws(() => toolsMod.validateReport({
+      status: 'completed', summary: 's', evidence: ['e'], acceptance: '验收未运行', unresolved: [],
+    }), /没有跑|没跑|未运行/u, '整段只有「未运行」仍必须拒绝');
   });
 
     await check('删掉未决项不等于解决它：要留下显式诊断（2026-12-14 第五轮真机）', async () => {

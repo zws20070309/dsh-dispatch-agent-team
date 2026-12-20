@@ -311,7 +311,13 @@ check('归属显示成 @名字（无主的显示未认领）', tasks.every((t) =
 const st = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('st '));
 check('每条都有状态徽章', st.length === tasks.length, String(st.length));
 const groups = all.filter((n) => typeof n.className === 'string' && n.className.startsWith('grp')).map((n) => n.textContent);
-check('分组标题按「活 → 已完成」出现', groups[0] !== undefined && groups[0].indexOf('已完成') >= 0, JSON.stringify(groups));
+// 判据必须随真实数据走：有 in_progress/pending 时第一组是「进行中 / 待派」，
+// 全完成时第一组才是「已完成」。旧断言把「已完成在第一组」写死了 —— 只在
+// fixture 恰好全完成时成立；2026-12-20 真机 session-2581ba51 有 3 条 in_progress，
+// 旧断言当场假红（实际分组顺序是对的）。
+const hasLiveTask = tasks.some((t) => t.status === 'in_progress' || t.status === 'pending');
+const firstGroupWant = hasLiveTask ? wsText('wsTasksGroupLive') : wsText('wsTasksGroupDone');
+check('分组标题按「活 → 已完成」出现', groups[0] !== undefined && groups[0].indexOf(firstGroupWant) >= 0, JSON.stringify(groups));
 check('标题行给出总数', all.some((n) => n.className === 'cnt' && n.textContent === String(tasks.length)),
   JSON.stringify(all.filter((n) => n.className === 'cnt').map((n) => n.textContent)));
 // 四态计数：真实数据里 completed 与 deleted 都有，所以旧断言「已完成 = 任务总数」必然红。
